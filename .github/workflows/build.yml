@@ -8,9 +8,13 @@ on:
                 type: boolean
                 default: false
             runner:
-                description: Runner label (a larger Linux x64 runner builds much faster)
+                description: Android runner label (a larger Linux x64 runner builds much faster)
                 type: string
                 default: ubuntu-latest
+            ios_runner:
+                description: iOS runner label (macOS with Xcode)
+                type: string
+                default: macos-15
 
 permissions:
     contents: read
@@ -62,9 +66,55 @@ jobs:
                   compression-level: 0
                   if-no-files-found: error
 
+    build-ios:
+        name: ${{ matrix.target }}
+        runs-on: ${{ inputs.ios_runner }}
+        timeout-minutes: 360
+        strategy:
+            fail-fast: false
+            matrix:
+                target: [ios-arm64, ios-simulator-arm64, ios-simulator-x86_64]
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Free disk space on the hosted runner
+              if: runner.environment == 'github-hosted'
+              run: |
+                  active_xcode=$(xcode-select -p)/../..
+                  for app in /Applications/Xcode*.app; do
+                      if [[ -d "$app" && ! -L "$app" && ! "$app" -ef "$active_xcode" ]]; then
+                          sudo rm -rf "$app"
+                      fi
+                  done
+                  df -h .
+
+            - name: Sync
+              run: ./build.sh sync
+
+            - name: Build
+              run: ./build.sh build ${{ matrix.target }}
+
+            - name: Verify the patched iOS library
+              env:
+                  TARGET: ${{ matrix.target }}
+              run: |
+                  archive="out/impeller-sdk-$TARGET.zip"
+                  unzip -p "$archive" include/impeller.h | grep '^#define IMPELLER_MINION_EXTENSIONS '
+                  lib="$RUNNER_TEMP/libimpeller.a"
+                  unzip -p "$archive" lib/libimpeller.a > "$lib"
+                  xcrun lipo "$lib" -verify_arch "${TARGET##*-}"
+                  xcrun nm -gU "$lib" | grep ' _ImpellerParagraphStyleSetLetterSpacing$'
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: impeller-sdk-${{ matrix.target }}
+                  path: out/impeller-sdk-${{ matrix.target }}.zip
+                  compression-level: 0
+                  if-no-files-found: error
+
     release:
         if: ${{ inputs.release }}
-        needs: build
+        needs: [build, build-ios]
         runs-on: ubuntu-latest
         permissions:
             contents: write
@@ -74,7 +124,7 @@ jobs:
             - uses: actions/download-artifact@v4
               with:
                   path: out
-                  pattern: impeller-sdk-android-*
+                  pattern: impeller-sdk-*
                   merge-multiple: true
 
             - name: Publish
@@ -85,14 +135,14 @@ jobs:
                   tag=$revision-minion.$(tr -d '[:space:]' < RELEASE)
 
                   cd out
-                  sha256sum impeller-sdk-android-*.zip > SHA256SUMS
+                  sha256sum impeller-sdk-*.zip > SHA256SUMS
                   cat SHA256SUMS
 
                   if gh release view "$tag" > /dev/null 2>&1; then
-                      gh release upload "$tag" impeller-sdk-android-*.zip SHA256SUMS --clobber
+                      gh release upload "$tag" impeller-sdk-*.zip SHA256SUMS --clobber
                   else
-                      gh release create "$tag" impeller-sdk-android-*.zip SHA256SUMS \
+                      gh release create "$tag" impeller-sdk-*.zip SHA256SUMS \
                           --target "$GITHUB_SHA" \
                           --title "$tag" \
-                          --notes "Impeller interop SDK for Android built from flutter/flutter@$revision with patches/interop.patch."
+                          --notes "Impeller interop SDK for Android and iOS built from flutter/flutter@$revision with patches/interop.patch."
                   fi

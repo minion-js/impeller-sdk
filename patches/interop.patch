@@ -1,3 +1,44 @@
+diff --git a/engine/src/flutter/BUILD.gn b/engine/src/flutter/BUILD.gn
+index 3613b7d..80c0f1a 100644
+--- a/engine/src/flutter/BUILD.gn
++++ b/engine/src/flutter/BUILD.gn
+@@ -168,7 +168,7 @@ group("flutter") {
+   }
+
+   # Build the standalone Impeller library.
+-  if (is_mac || is_linux || is_win || is_android || is_qnx) {
++  if (is_mac || is_ios || is_linux || is_win || is_android || is_qnx) {
+     public_deps += [ "//flutter/impeller/toolkit/interop:sdk" ]
+   }
+
+diff --git a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
+index dddfeef..75e60cc 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
++++ b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
+@@ -199,10 +199,10 @@ zip_bundle("sdk") {
+
+   output = "${zip_out_dir}/impeller_sdk.zip"
+
+-  deps = [
+-    ":shared_library",
+-    ":static_library",
+-  ]
++  deps = [ ":static_library" ]
++  if (!is_ios) {
++    deps += [ ":shared_library" ]
++  }
+   if (is_linux || is_mac || is_win) {
+     deps += [ "//flutter/impeller/compiler:impellerc" ]
+   }
+@@ -261,7 +261,7 @@ zip_bundle("sdk") {
+     ]
+   }
+
+-  if (is_mac || is_linux || is_android || is_qnx) {
++  if (is_mac || is_ios || is_linux || is_android || is_qnx) {
+     files += [
+       {
+         source =
 diff --git a/engine/src/flutter/impeller/toolkit/interop/formats.h b/engine/src/flutter/impeller/toolkit/interop/formats.h
 index 9140dd2..9f6c669 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/formats.h

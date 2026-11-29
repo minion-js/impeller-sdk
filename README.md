@@ -1,13 +1,13 @@
 # Minion Impeller SDK
 
 Builds of Flutter's [Impeller interop SDK](https://github.com/flutter/flutter/tree/master/engine/src/flutter/impeller/toolkit/interop)
-(`impeller_sdk.zip`) for Android, with a small patch that exposes typography features Minion
-needs. The patch only adds thin C wrappers over features the engine's text stack (`txt` /
-SkParagraph) already implements; nothing in Impeller's rendering changes.
+(`impeller_sdk.zip`) for Android and iOS. The patch exposes typography features that the engine's
+text stack (`txt` / SkParagraph) already implements and enables packaging the static SDK for iOS.
 
 - Engine: flutter/flutter at the commit in [`REVISION`](REVISION)
   (`685f4cfaa9d07d1504a7d1bf8a8daa8573000d57`), the revision Minion pins.
-- ABIs: `arm64-v8a`, `armeabi-v7a`, `x86_64`. No host builds.
+- Android ABIs: `arm64-v8a`, `armeabi-v7a`, `x86_64`.
+- iOS targets: arm64 devices and arm64 or x86_64 simulators.
 - Releases: `<revision>-minion.<n>`, where `<n>` is [`RELEASE`](RELEASE).
 
 ## What the patch adds
@@ -56,24 +56,31 @@ the placeholder rects. `impeller.hpp` has matching C++ wrappers. The header comm
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-android-arm64-v8a.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-android-armeabi-v7a.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-android-x86_64.zip
+https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-ios-arm64.zip
+https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-ios-simulator-arm64.zip
+https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-ios-simulator-x86_64.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/SHA256SUMS
 ```
 
-Each zip has the stock `impeller_sdk.zip` layout (`include/impeller.h`, `include/impeller.hpp`,
-`lib/libimpeller.so`, `lib/libimpeller.a`, `README.md`, `examples/`, `LICENSE.sdk.md`) plus
+Each zip includes `include/impeller.h`, `include/impeller.hpp`, `lib/libimpeller.a`,
+`README.md`, `examples/` and `LICENSE.sdk.md`. Android zips also include `lib/libimpeller.so`.
+On iOS, link the static library for the app's destination and CPU. Both platforms include
 `LICENSE` (Flutter's BSD-3-Clause license), `THIRD_PARTY_LICENSES` (the engine's license list for
-bundled third-party code), `MINION.md` and `interop.patch`. Like the stock SDK, the libraries keep
-their debug symbols; strip them when packaging an app.
+bundled third-party code), `MINION.md` and `interop.patch`. Android libraries retain their debug
+symbols. Strip them when packaging an Android app.
 
 ## Building
 
-Android targets need a Linux x64 host (WSL 2 works). Expect a ~30 GB checkout and ~10 GB of
-build output per ABI.
+Android targets need a Linux x64 host (WSL 2 works). iOS targets need macOS with Xcode,
+the iOS SDKs and the Metal compiler. Allow space for a ~30 GB checkout and ~10 GB of
+build output per target.
 
 ```sh
 ./build.sh sync                 # depot_tools, flutter/flutter at REVISION, gclient sync
-./build.sh build                # patch, build all three ABIs, package, SHA256SUMS
-./build.sh build arm64-v8a      # one ABI
+./build.sh build                # all Android targets on Linux or all iOS targets on macOS
+./build.sh build arm64-v8a      # one Android ABI
+./build.sh build ios-arm64      # one iOS device build
+./build.sh build ios-simulator-arm64  # one Apple silicon simulator build
 ./build.sh all                  # sync + build
 ```
 
@@ -82,25 +89,25 @@ build output per ABI.
 | `IMPELLER_SDK_WORK` | `~/impeller-sdk-work` | depot_tools, the flutter checkout and build directories |
 | `IMPELLER_SDK_OUT` | `./out` | release zips and `SHA256SUMS` |
 | `MINION_RELEASE` | `RELEASE` | `<n>` written into `MINION.md` |
-| `JOBS` | `nproc` | ninja parallelism |
+| `JOBS` | host CPU count | ninja parallelism |
 
 `build` resets the flutter checkout to `REVISION` before applying the patch, so it can be rerun
-after editing the patch; ninja only recompiles what changed. Each ABI is configured like
-Flutter's own `android-*` SDK builds (`flutter/tools/gn --android --android-cpu=<cpu> --no-lto`)
-and builds the `flutter/impeller/toolkit/interop:sdk` target.
+after editing the patch; ninja only recompiles what changed. Both platforms build
+`flutter/impeller/toolkit/interop:sdk`. Android uses Flutter's `--android --android-cpu=<cpu> --no-lto`
+configuration. iOS uses `--ios`, adding `--simulator --simulator-cpu=<cpu>` for simulator builds.
 
 ### GitHub Actions
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) runs on manual dispatch: one job per
-ABI uploads its zip as an artifact, and with `release` checked a final job creates (or updates)
-the `<revision>-minion.<n>` release with the three zips and `SHA256SUMS`. A full engine build is
-long on standard 4-core runners; the `runner` input accepts a larger runner label.
+Run the **Build** workflow manually to upload one artifact per target. Select `release` to publish
+all six SDK zips and one `SHA256SUMS` file under `<revision>-minion.<n>`. Use `runner` to select
+the Linux runner for Android and `ios_runner` to select the macOS runner for iOS.
+[`build.yml`](.github/workflows/build.yml)
 
 ## Changing the patch
 
-1. Edit the files under `engine/src/flutter/impeller/toolkit/interop` in the synced checkout
-   (`$IMPELLER_SDK_WORK/flutter`) and regenerate the patch from the flutter root with
-   `git diff > patches/interop.patch`.
+1. Edit the interop sources or SDK build rules in the synced Flutter checkout. From this
+   repository, regenerate the patch with
+   `git -C "${IMPELLER_SDK_WORK:-$HOME/impeller-sdk-work}/flutter" diff > patches/interop.patch`.
 2. Bump `IMPELLER_MINION_EXTENSIONS` in the patched header when the API changes, and `RELEASE`
    for every new release on the same engine revision.
 3. Moving to a new engine revision means updating `REVISION`, resetting `RELEASE` to `1` and

@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Builds the Minion-patched Impeller interop SDK (impeller_sdk.zip) for Android.
+# Builds the Minion-patched Impeller interop SDK for Android and iOS.
 #
-# Usage: ./build.sh [sync|build|all] [abi...]
+# Usage: ./build.sh [sync|build|all] [target...]
 #   sync   fetch depot_tools, check out flutter/flutter at $REVISION and run gclient sync
-#   build  apply patches/interop.patch, build the interop SDK for each ABI and package it
+#   build  apply patches/interop.patch, build the interop SDK for each target and package it
 #   all    sync, then build (default)
 #
-# ABIs: arm64-v8a armeabi-v7a x86_64 (default: all three).
+# Android: arm64-v8a armeabi-v7a x86_64 (default on Linux).
+# iOS: ios-arm64 ios-simulator-arm64 ios-simulator-x86_64 (default on macOS).
 #
 # Environment:
 #   IMPELLER_SDK_WORK  checkout and build directory (default: $HOME/impeller-sdk-work)
 #   IMPELLER_SDK_OUT   where the release zips and SHA256SUMS are written (default: ./out)
 #   MINION_RELEASE     the <n> in the <revision>-minion.<n> release tag (default: from ./RELEASE)
-#   JOBS               ninja parallelism (default: nproc)
+#   JOBS               ninja parallelism (default: host CPU count)
 
 set -euo pipefail
 
@@ -21,7 +22,7 @@ REVISION=$(tr -d '[:space:]' < "$ROOT/REVISION")
 MINION_RELEASE=${MINION_RELEASE:-$(tr -d '[:space:]' < "$ROOT/RELEASE")}
 WORK=${IMPELLER_SDK_WORK:-$HOME/impeller-sdk-work}
 OUT=${IMPELLER_SDK_OUT:-$ROOT/out}
-JOBS=${JOBS:-$(nproc)}
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
 PATCH=$ROOT/patches/interop.patch
 FLUTTER=$WORK/flutter
 ENGINE=$FLUTTER/engine/src
@@ -31,7 +32,7 @@ export DEPOT_TOOLS_METRICS=0
 export GCLIENT_SUPPRESS_GIT_VERSION_WARNING=1
 
 log() {
-    printf '\n[%(%H:%M:%S)T] %s\n' -1 "$*"
+    printf '\n[%s] %s\n' "$(date +%T)" "$*"
 }
 
 # Maps an Android ABI to the engine's --android-cpu value.
@@ -41,7 +42,7 @@ android_cpu() {
         armeabi-v7a) echo arm ;;
         x86_64) echo x64 ;;
         *)
-            echo "Unsupported ABI: $1" >&2
+            echo "Unsupported SDK target: $1" >&2
             exit 1
             ;;
     esac
@@ -108,51 +109,67 @@ apply_patch() {
     log "Applied $(basename "$PATCH")"
 }
 
-build_abi() {
-    local abi=$1
-    local cpu
-
-    cpu=$(android_cpu "$abi")
-    local target_dir=minion_android_$cpu
+build_target() {
+    local target=$1
+    local platform=ios cpu gn_args
+    local target_dir=minion_${target//-/_}
+    local archive_target=$target
+    case $target in
+        ios-arm64)
+            cpu=arm64
+            gn_args=(--ios)
+            ;;
+        ios-simulator-arm64|ios-simulator-x86_64)
+            cpu=${target##*-}
+            if [[ $cpu == x86_64 ]]; then
+                cpu=x64
+            fi
+            gn_args=(--ios --simulator --simulator-cpu "$cpu")
+            ;;
+        *)
+            platform=android
+            cpu=$(android_cpu "$target")
+            gn_args=(--android --android-cpu "$cpu")
+            target_dir=minion_android_$cpu
+            archive_target=android-$target
+            ;;
+    esac
     local out_dir=$ENGINE/out/$target_dir
 
-    log "Configuring $abi ($target_dir)"
+    log "Configuring $target ($target_dir)"
     cd "$ENGINE"
-    # Same configuration as Flutter's CI uses for the published android-* impeller_sdk.zip,
-    # without remote build execution.
     python3 flutter/tools/gn \
         --target-dir "$target_dir" \
-        --android \
-        --android-cpu "$cpu" \
+        "${gn_args[@]}" \
         --no-lto \
         --no-rbe
 
     local ninja=$FLUTTER/third_party/ninja/ninja
-    local patched
+    local object patched=()
 
     # Compile the interop library sources first so a broken patch fails before the long build.
     # The examples in the same directory are not part of the SDK and need desktop GL headers.
-    mapfile -t patched < <("$ninja" -C "$out_dir" -t targets all |
+    while IFS= read -r object; do
+        patched+=("$object")
+    done < <("$ninja" -C "$out_dir" -t targets all |
         grep -oE '^obj/flutter/impeller/toolkit/interop/interop(_api|_base)?\.[a-z_]+\.o' |
         sort -u)
 
-    if [[ ${#patched[@]} -gt 0 ]]; then
-        log "Compiling ${#patched[@]} interop objects for $abi"
+    if [[ -n ${patched[0]:-} ]]; then
+        log "Compiling ${#patched[@]} interop objects for $target"
         "$ninja" -C "$out_dir" -j "$JOBS" "${patched[@]}"
     fi
 
-    log "Building $abi"
+    log "Building $target"
     "$ninja" -C "$out_dir" -j "$JOBS" flutter/impeller/toolkit/interop:sdk
 
-    package_abi "$abi" "$cpu" "$out_dir"
+    package_sdk "$archive_target" "$out_dir/zip_archives/$platform-$cpu/impeller_sdk.zip"
 }
 
-package_abi() {
-    local abi=$1
-    local cpu=$2
-    local out_dir=$3
-    local source=$out_dir/zip_archives/android-$cpu/impeller_sdk.zip
-    local archive=$OUT/impeller-sdk-android-$abi.zip
+package_sdk() {
+    local target=$1
+    local source=$2
+    local archive=$OUT/impeller-sdk-$target.zip
     local extra
 
     mkdir -p "$OUT"
@@ -176,7 +193,7 @@ EOF
     cat > "$extra/MINION.md" <<EOF
 # Minion Impeller SDK
 
-Impeller interop SDK built from flutter/flutter@$REVISION for Android $abi
+Impeller interop SDK built from flutter/flutter@$REVISION for $target
 with the Minion interop extensions applied (\`interop.patch\`).
 
 Release: $REVISION-minion.$MINION_RELEASE
@@ -192,22 +209,25 @@ EOF
 
 write_checksums() {
     cd "$OUT"
-    sha256sum impeller-sdk-android-*.zip > SHA256SUMS
+    shasum -a 256 impeller-sdk-*.zip > SHA256SUMS
     log "Checksums ($OUT/SHA256SUMS)"
     cat SHA256SUMS
 }
 
 build() {
-    local abis=("$@")
-
-    if [[ ${#abis[@]} -eq 0 ]]; then
-        abis=(arm64-v8a armeabi-v7a x86_64)
+    local target
+    if [[ $# -eq 0 ]]; then
+        if [[ $(uname -s) == Darwin ]]; then
+            set -- ios-arm64 ios-simulator-arm64 ios-simulator-x86_64
+        else
+            set -- arm64-v8a armeabi-v7a x86_64
+        fi
     fi
 
     apply_patch
 
-    for abi in "${abis[@]}"; do
-        build_abi "$abi"
+    for target in "$@"; do
+        build_target "$target"
     done
 
     write_checksums
