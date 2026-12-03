@@ -2,7 +2,8 @@
 
 Builds of Flutter's [Impeller interop SDK](https://github.com/flutter/flutter/tree/master/engine/src/flutter/impeller/toolkit/interop)
 (`impeller_sdk.zip`) for Android and iOS. The patch exposes typography features that the engine's
-text stack (`txt` / SkParagraph) already implements and enables packaging the static SDK for iOS.
+text stack (`txt` / SkParagraph) already implements, adds explicit Vulkan drawable sizes for Android,
+and enables packaging the static SDK for iOS.
 
 - Engine: flutter/flutter at the commit in [`REVISION`](REVISION)
   (`685f4cfaa9d07d1504a7d1bf8a8daa8573000d57`), the revision Minion pins.
@@ -12,7 +13,7 @@ text stack (`txt` / SkParagraph) already implements and enables packaging the st
 
 ## What the patch adds
 
-`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `1`). Guard every use so the
+`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `2`). Guard every use so the
 same code still compiles against the stock SDK:
 
 ```c
@@ -49,6 +50,14 @@ A placeholder is one U+FFFC character (one UTF-16 code unit) in every index the 
 reports. Placeholders cut off by `ImpellerParagraphStyleSetMaxLines` are missing from the end of
 the placeholder rects. `impeller.hpp` has matching C++ wrappers. The header comments in
 [`patches/interop.patch`](patches/interop.patch) document every parameter.
+
+### Vulkan surfaces
+
+Extension level 2 exposes `ImpellerVulkanSwapchainCreateWithSizeNew` and
+`ImpellerVulkanSwapchainSetSize`. On Android, pass the current physical size from
+the surface lifecycle at creation and update it on the render thread before acquiring
+another drawable after a resize. A call with positive dimensions takes ownership of
+the surface at creation, including when Vulkan swapchain creation fails.
 
 ## Release assets
 

@@ -4,21 +4,57 @@ index 3613b7d..80c0f1a 100644
 +++ b/engine/src/flutter/BUILD.gn
 @@ -168,7 +168,7 @@ group("flutter") {
    }
-
+ 
    # Build the standalone Impeller library.
 -  if (is_mac || is_linux || is_win || is_android || is_qnx) {
 +  if (is_mac || is_ios || is_linux || is_win || is_android || is_qnx) {
      public_deps += [ "//flutter/impeller/toolkit/interop:sdk" ]
    }
-
+ 
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc
+index 286a9f4..5380918 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc
+@@ -66,24 +66,16 @@ std::unique_ptr<Surface> KHRSwapchainVK::AcquireNextDrawable(
+     }
+   }
+ 
+-// When the swapchain says its out-of-date, we attempt to read the underlying
+-// surface size and re-create the swapchain at that size automatically (subject
+-// to a specific number of retries). However, on some platforms, the surface
+-// size reported by the Vulkan API may be stale for several frames. Those
+-// platforms must explicitly set the swapchain size using out-of-band (to
+-// Vulkan) APIs.
+-//
+-// TODO(163070): Expose the API to set surface size in impeller.h
+-#if !FML_OS_ANDROID
+-  constexpr const size_t kMaxResizeAttempts = 3u;
+-  if (resize_retry_count == kMaxResizeAttempts) {
+-    VALIDATION_LOG << "Attempted to resize the swapchain" << kMaxResizeAttempts
+-                   << " time unsuccessfully. This platform likely doesn't "
+-                      "support returning the current swapchain extents and "
+-                      "must recreate the swapchain using the actual size.";
++  constexpr size_t kMaxResizeAttempts = 3u;
++  if (resize_retry_count >= kMaxResizeAttempts) {
++    VALIDATION_LOG << "Failed to resize the Vulkan swapchain after "
++                   << kMaxResizeAttempts << " attempts.";
+     return nullptr;
+   }
+ 
++#if !FML_OS_ANDROID
++  // Android embedders supply the size from their surface lifecycle because
++  // Vulkan can report stale surface dimensions during a resize.
+   size_ = impl_->GetCurrentUnderlyingSurfaceSize().value_or(size_);
+ #endif  // !FML_OS_ANDROID
+ 
 diff --git a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
 index dddfeef..75e60cc 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
 +++ b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
 @@ -199,10 +199,10 @@ zip_bundle("sdk") {
-
+ 
    output = "${zip_out_dir}/impeller_sdk.zip"
-
+ 
 -  deps = [
 -    ":shared_library",
 -    ":static_library",
@@ -33,12 +69,74 @@ index dddfeef..75e60cc 100644
 @@ -261,7 +261,7 @@ zip_bundle("sdk") {
      ]
    }
-
+ 
 -  if (is_mac || is_linux || is_android || is_qnx) {
 +  if (is_mac || is_ios || is_linux || is_android || is_qnx) {
      files += [
        {
          source =
+diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
+index ffd91ff..a8c5611 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
+@@ -8,7 +8,9 @@
+ 
+ namespace impeller::interop {
+ 
+-SwapchainVK::SwapchainVK(Context& context, VkSurfaceKHR c_surface)
++SwapchainVK::SwapchainVK(Context& context,
++                         VkSurfaceKHR c_surface,
++                         const ISize& size)
+     : context_(Ref(&context)) {
+   if (!context.IsVulkan()) {
+     VALIDATION_LOG << "Context is not Vulkan.";
+@@ -25,10 +27,8 @@ SwapchainVK::SwapchainVK(Context& context, VkSurfaceKHR c_surface)
+   auto surface = vk::UniqueSurfaceKHR(
+       vk::SurfaceKHR{c_surface},
+       impeller::ContextVK::Cast(*context_->GetContext()).GetInstance());
+-  auto swapchain = impeller::SwapchainVK::Create(context.GetContext(),  //
+-                                                 std::move(surface),    //
+-                                                 ISize::MakeWH(1, 1)    //
+-  );
++  auto swapchain =
++      impeller::SwapchainVK::Create(context.GetContext(), std::move(surface), size);
+   if (!swapchain) {
+     VALIDATION_LOG << "Could not create Vulkan swapchain.";
+     return;
+@@ -42,6 +42,12 @@ bool SwapchainVK::IsValid() const {
+   return swapchain_ && swapchain_->IsValid();
+ }
+ 
++void SwapchainVK::SetSize(const ISize& size) {
++  if (IsValid()) {
++    swapchain_->UpdateSurfaceSize(size);
++  }
++}
++
+ ScopedObject<SurfaceVK> SwapchainVK::AcquireNextSurface() {
+   if (!IsValid()) {
+     return nullptr;
+diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
+index 610af59..bc1915e 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
++++ b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
+@@ -17,7 +17,7 @@ class SwapchainVK final
+     : public Object<SwapchainVK,
+                     IMPELLER_INTERNAL_HANDLE_NAME(ImpellerVulkanSwapchain)> {
+  public:
+-  SwapchainVK(Context& context, VkSurfaceKHR surface);
++  SwapchainVK(Context& context, VkSurfaceKHR surface, const ISize& size);
+ 
+   ~SwapchainVK();
+ 
+@@ -27,6 +27,7 @@ class SwapchainVK final
+ 
+   SwapchainVK& operator=(const SwapchainVK&) = delete;
+ 
++  void SetSize(const ISize& size);
+   ScopedObject<SurfaceVK> AcquireNextSurface();
+ 
+  private:
 diff --git a/engine/src/flutter/impeller/toolkit/interop/formats.h b/engine/src/flutter/impeller/toolkit/interop/formats.h
 index 9140dd2..9f6c669 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/formats.h
@@ -121,10 +219,60 @@ index 9140dd2..9f6c669 100644
  
  #endif  // FLUTTER_IMPELLER_TOOLKIT_INTEROP_FORMATS_H_
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-index 601df5c..ad5c7b2 100644
+index 601df5c..63d114c 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-@@ -1231,6 +1231,64 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle paragraph_style,
+@@ -198,17 +198,44 @@ ImpellerVulkanSwapchain ImpellerVulkanSwapchainCreateNew(
+     ImpellerContext context,
+     void* vulkan_surface_khr) {
+ #if IMPELLER_ENABLE_VULKAN
+-  return Create<SwapchainVK>(
+-             *GetPeer(context),                                  //
+-             reinterpret_cast<VkSurfaceKHR>(vulkan_surface_khr)  //
+-             )
+-      .Leak();
++  constexpr ImpellerISize kInitialSize{1, 1};
++  return ImpellerVulkanSwapchainCreateWithSizeNew(context, vulkan_surface_khr,
++                                               &kInitialSize);
+ #else   // IMPELLER_ENABLE_VULKAN
+   VALIDATION_LOG << "Vulkan not available.";
+   return nullptr;
+ #endif  // IMPELLER_ENABLE_VULKAN
+ }
+ 
++IMPELLER_EXTERN_C
++ImpellerVulkanSwapchain ImpellerVulkanSwapchainCreateWithSizeNew(
++    ImpellerContext context,
++    void* vulkan_surface_khr,
++    const ImpellerISize* size) {
++#if IMPELLER_ENABLE_VULKAN
++  if (size->width > 0 && size->height > 0) {
++    return Create<SwapchainVK>(*GetPeer(context),
++                               reinterpret_cast<VkSurfaceKHR>(vulkan_surface_khr),
++                               ISize::MakeWH(size->width, size->height))
++        .Leak();
++  }
++  return nullptr;
++#else
++  VALIDATION_LOG << "Vulkan not available.";
++  return nullptr;
++#endif
++}
++
++IMPELLER_EXTERN_C
++void ImpellerVulkanSwapchainSetSize(ImpellerVulkanSwapchain swapchain,
++                                   const ImpellerISize* size) {
++#if IMPELLER_ENABLE_VULKAN
++  if (size->width > 0 && size->height > 0) {
++    GetPeer(swapchain)->SetSize(ISize::MakeWH(size->width, size->height));
++  }
++#endif
++}
++
+ IMPELLER_EXTERN_C
+ void ImpellerVulkanSwapchainRetain(ImpellerVulkanSwapchain swapchain) {
+   ObjectBase::SafeRetain(swapchain);
+@@ -1231,6 +1258,64 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle paragraph_style,
    GetPeer(paragraph_style)->SetEllipsis(ReadString(ellipsis));
  }
  
@@ -189,7 +337,7 @@ index 601df5c..ad5c7b2 100644
  IMPELLER_EXTERN_C
  void ImpellerDisplayListBuilderDrawParagraph(ImpellerDisplayListBuilder builder,
                                               ImpellerParagraph paragraph,
-@@ -1310,6 +1368,13 @@ ImpellerParagraph ImpellerParagraphBuilderBuildParagraphNew(
+@@ -1310,6 +1395,13 @@ ImpellerParagraph ImpellerParagraphBuilderBuildParagraphNew(
    return GetPeer(paragraph_builder)->Build(width).Leak();
  }
  
@@ -203,7 +351,7 @@ index 601df5c..ad5c7b2 100644
  IMPELLER_EXTERN_C
  void ImpellerParagraphRetain(ImpellerParagraph paragraph) {
    ObjectBase::SafeRetain(paragraph);
-@@ -1367,6 +1432,37 @@ void ImpellerParagraphGetWordBoundary(ImpellerParagraph paragraph,
+@@ -1367,6 +1459,37 @@ void ImpellerParagraphGetWordBoundary(ImpellerParagraph paragraph,
    *out_range = GetPeer(paragraph)->GetWordBoundary(code_unit_index);
  }
  
@@ -242,7 +390,7 @@ index 601df5c..ad5c7b2 100644
  ImpellerTypographyContext ImpellerTypographyContextNew() {
    auto context = Create<TypographyContext>();
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
-index 440f83a..d077205 100644
+index 440f83a..ba60003 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
 @@ -85,6 +85,14 @@ IMPELLER_EXTERN_C_BEGIN
@@ -255,11 +403,22 @@ index 440f83a..d077205 100644
 +/// can still compile against the stock SDK. The value grows when the
 +/// extensions change.
 +///
-+#define IMPELLER_MINION_EXTENSIONS 1
++#define IMPELLER_MINION_EXTENSIONS 2
 +
  //------------------------------------------------------------------------------
  /// The current Impeller API version.
  ///
+@@ -264,8 +272,8 @@ IMPELLER_DEFINE_HANDLE(ImpellerGlyphInfo);
+ /// Represents a two-dimensional path that is immutable and graphics context
+ /// agnostic.
+ ///
+-/// Paths in Impeller consist of linear, cubic Bézier curve, and quadratic
+-/// Bézier curve segments. All other shapes are approximations using these
++/// Paths in Impeller consist of linear, cubic BÃƒÂ©zier curve, and quadratic
++/// BÃƒÂ©zier curve segments. All other shapes are approximations using these
+ /// building blocks.
+ ///
+ /// Paths are created using path builder that allow for the configuration of the
 @@ -496,6 +504,53 @@ typedef enum ImpellerTextDecorationStyle {
    kImpellerTextDecorationStyleWavy,
  } ImpellerTextDecorationStyle;
@@ -343,7 +502,34 @@ index 440f83a..d077205 100644
  //------------------------------------------------------------------------------
  // Version
  //------------------------------------------------------------------------------
-@@ -2586,6 +2663,110 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle IMPELLER_NONNULL
+@@ -782,6 +859,26 @@ bool ImpellerContextGetVulkanInfo(ImpellerContext IMPELLER_NONNULL context,
+ // Vulkan Swapchain
+ //------------------------------------------------------------------------------
+ 
++/// @brief  Creates a Vulkan swapchain for an explicit size in physical pixels.
++///         On Android, pass the size delivered by the surface lifecycle.
++///         The surface must belong to the context's Vulkan instance. Ownership
++///         passes to Impeller when the supplied size is positive.
++///
++/// @return The swapchain, or NULL if the size or swapchain is invalid.
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerVulkanSwapchain IMPELLER_NULLABLE
++ImpellerVulkanSwapchainCreateWithSizeNew(
++    ImpellerContext IMPELLER_NONNULL context,
++    void* IMPELLER_NONNULL vulkan_surface_khr,
++    const ImpellerISize* IMPELLER_NONNULL size);
++
++/// @brief Updates the drawable size in physical pixels before the next acquire.
++///        A nonpositive size is ignored. Call on the swapchain's rendering
++///        thread between frames.
++IMPELLER_EXPORT
++void ImpellerVulkanSwapchainSetSize(
++    ImpellerVulkanSwapchain IMPELLER_NONNULL swapchain,
++    const ImpellerISize* IMPELLER_NONNULL size);
++
+ //------------------------------------------------------------------------------
+ /// @brief      Create a new Vulkan swapchain using a VkSurfaceKHR instance.
+ ///             Ownership of the surface is transferred over to Impeller. The
+@@ -2586,6 +2683,110 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle IMPELLER_NONNULL
                                             paragraph_style,
                                         const char* IMPELLER_NULLABLE ellipsis);
  
@@ -454,7 +640,7 @@ index 440f83a..d077205 100644
  //------------------------------------------------------------------------------
  // Paragraph Builder
  //------------------------------------------------------------------------------
-@@ -2684,6 +2865,20 @@ ImpellerParagraphBuilderBuildParagraphNew(
+@@ -2684,6 +2885,20 @@ ImpellerParagraphBuilderBuildParagraphNew(
      ImpellerParagraphBuilder IMPELLER_NONNULL paragraph_builder,
      float width);
  
@@ -475,7 +661,7 @@ index 440f83a..d077205 100644
  //------------------------------------------------------------------------------
  // Paragraph
  //------------------------------------------------------------------------------
-@@ -2814,6 +3009,49 @@ void ImpellerParagraphGetWordBoundary(
+@@ -2814,6 +3029,49 @@ void ImpellerParagraphGetWordBoundary(
      size_t code_unit_index,
      ImpellerRange* IMPELLER_NONNULL out_range);
  
