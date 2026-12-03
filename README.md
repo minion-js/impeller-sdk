@@ -107,9 +107,10 @@ configuration. iOS uses `--ios`, adding `--simulator --simulator-cpu=<cpu>` for 
 
 ### GitHub Actions
 
-Run the **Build** workflow manually to upload one artifact per target. Select `release` to publish
-all six SDK zips and one `SHA256SUMS` file under `<revision>-minion.<n>`. Use `runner` to select
-the Linux runner for Android and `ios_runner` to select the macOS runner for iOS.
+Run the **Build** workflow manually to upload one artifact per target. Select `skip_ios` for an
+Android-only run. Select `release` to publish the built SDK zips and a `SHA256SUMS` file under
+`<revision>-minion.<n>`. Use `runner` to select the Linux runner for Android and `ios_runner`
+to select the macOS runner when building iOS.
 [`build.yml`](.github/workflows/build.yml)
 
 ## Changing the patch

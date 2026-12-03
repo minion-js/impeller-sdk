@@ -11,6 +11,10 @@ on:
                 description: Android runner label (a larger Linux x64 runner builds much faster)
                 type: string
                 default: ubuntu-latest
+            skip_ios:
+                description: Skip iOS builds (build and optionally publish Android SDKs only)
+                type: boolean
+                default: false
             ios_runner:
                 description: iOS runner label (macOS with Xcode)
                 type: string
@@ -67,6 +71,7 @@ jobs:
                   if-no-files-found: error
 
     build-ios:
+        if: ${{ !inputs.skip_ios }}
         name: ${{ matrix.target }}
         runs-on: ${{ inputs.ios_runner }}
         timeout-minutes: 360
@@ -113,7 +118,10 @@ jobs:
                   if-no-files-found: error
 
     release:
-        if: ${{ inputs.release }}
+        if: >-
+            ${{ !cancelled() && inputs.release && needs.build.result == 'success' &&
+                (needs.build-ios.result == 'success' ||
+                 (inputs.skip_ios && needs.build-ios.result == 'skipped')) }}
         needs: [build, build-ios]
         runs-on: ubuntu-latest
         permissions:
