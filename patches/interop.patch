@@ -11,6 +11,22 @@ index 3613b7d..80c0f1a 100644
      public_deps += [ "//flutter/impeller/toolkit/interop:sdk" ]
    }
  
+diff --git a/engine/src/flutter/build/secondary/flutter/third_party/json/BUILD.gn b/engine/src/flutter/build/secondary/flutter/third_party/json/BUILD.gn
+index cf3c9c1..02e30af 100644
+--- a/engine/src/flutter/build/secondary/flutter/third_party/json/BUILD.gn
++++ b/engine/src/flutter/build/secondary/flutter/third_party/json/BUILD.gn
+@@ -6,6 +6,11 @@ source_root = "//flutter/third_party/json"
+ 
+ config("json_public_config") {
+   include_dirs = [ "$source_root/include" ]
++
++  if (is_android && is_clang) {
++    # The pinned header uses whitespace before its literal operator suffixes.
++    cflags_cc = [ "-Wno-deprecated-literal-operator" ]
++  }
+ }
+ 
+ source_set("json") {
 diff --git a/engine/src/flutter/impeller/compiler/compiler_unittests.cc b/engine/src/flutter/impeller/compiler/compiler_unittests.cc
 index 16bb112..f3aa454 100644
 --- a/engine/src/flutter/impeller/compiler/compiler_unittests.cc
