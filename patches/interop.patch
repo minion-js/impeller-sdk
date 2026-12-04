@@ -11,6 +11,430 @@ index 3613b7d..80c0f1a 100644
      public_deps += [ "//flutter/impeller/toolkit/interop:sdk" ]
    }
  
+diff --git a/engine/src/flutter/impeller/compiler/compiler_unittests.cc b/engine/src/flutter/impeller/compiler/compiler_unittests.cc
+index 16bb112..f3aa454 100644
+--- a/engine/src/flutter/impeller/compiler/compiler_unittests.cc
++++ b/engine/src/flutter/impeller/compiler/compiler_unittests.cc
+@@ -10,9 +10,11 @@
+ #include "impeller/base/validation.h"
+ #include "impeller/compiler/compiler.h"
+ #include "impeller/compiler/compiler_test.h"
++#include "impeller/compiler/runtime_stage_data.h"
+ #include "impeller/compiler/source_options.h"
+ #include "impeller/compiler/types.h"
+ #include "impeller/compiler/utilities.h"
++#include "impeller/runtime_stage/runtime_stage.h"
+ 
+ namespace impeller {
+ namespace compiler {
+@@ -58,6 +60,32 @@ INSTANTIATE_TEST_SUITE_P(
+       return TargetPlatformToString(info.param);
+     });
+ 
++TEST(CompilerTest, PreservesVulkanSamplerBindingsOutsideDeclarationOrder) {
++  auto shader = std::make_shared<RuntimeStageData::Shader>();
++  shader->backend = RuntimeStageBackend::kVulkan;
++  shader->entrypoint = "main";
++  shader->stage = spv::ExecutionModelFragment;
++  // Only the stage metadata is decoded in this test; no GPU pipeline is built.
++  static constexpr uint8_t unused_code[] = {0};
++  shader->shader =
++      std::make_shared<fml::NonOwnedMapping>(unused_code, sizeof(unused_code));
++  shader->uniforms = {
++      {.name = "sharp", .binding = 66, .type = spirv_cross::SPIRType::SampledImage},
++      {.name = "blurred", .binding = 64, .type = spirv_cross::SPIRType::SampledImage},
++  };
++  RuntimeStageData data;
++  data.AddShader(shader);
++  auto stages = RuntimeStage::DecodeRuntimeStages(data.CreateMapping());
++  ASSERT_TRUE(stages.ok());
++  const auto& stage = stages->at(RuntimeStageBackend::kVulkan);
++  ASSERT_TRUE(stage);
++  ASSERT_EQ(stage->GetUniforms().size(), 2u);
++  EXPECT_EQ(stage->GetUniforms()[0].name, "sharp");
++  EXPECT_EQ(stage->GetUniforms()[0].binding, 66u);
++  EXPECT_EQ(stage->GetUniforms()[1].name, "blurred");
++  EXPECT_EQ(stage->GetUniforms()[1].binding, 64u);
++}
++
+ TEST(CompilerTest, Defines) {
+   std::shared_ptr<const fml::Mapping> fixture =
+       flutter::testing::OpenFixtureAsMapping("check_gles_definition.frag");
+diff --git a/engine/src/flutter/impeller/compiler/runtime_stage_data.cc b/engine/src/flutter/impeller/compiler/runtime_stage_data.cc
+index 6048c87..999ee11 100644
+--- a/engine/src/flutter/impeller/compiler/runtime_stage_data.cc
++++ b/engine/src/flutter/impeller/compiler/runtime_stage_data.cc
+@@ -320,6 +320,9 @@ std::unique_ptr<fb::RuntimeStageT> RuntimeStageData::CreateStageFlatbuffer(
+       return nullptr;
+     }
+     desc->location = uniform.location;
++    if (kvp->first == RuntimeStageBackend::kVulkan) {
++      desc->binding = uniform.binding;
++    }
+     desc->rows = uniform.rows;
+     desc->columns = uniform.columns;
+     auto uniform_type = ToUniformType(uniform.type);
+diff --git a/engine/src/flutter/impeller/entity/contents/runtime_effect_contents.h b/engine/src/flutter/impeller/entity/contents/runtime_effect_contents.h
+index c32c899..2c683f7 100644
+--- a/engine/src/flutter/impeller/entity/contents/runtime_effect_contents.h
++++ b/engine/src/flutter/impeller/entity/contents/runtime_effect_contents.h
+@@ -41,6 +41,11 @@ class RuntimeEffectContents final : public ColorSourceContents {
+   /// Load the runtime effect and ensure a default PSO is initialized.
+   bool BootstrapShader(const ContentContext& renderer) const;
+ 
++  // Queues the selected rectangle pipelines before waiting on the caller's worker.
++  bool PrepareVulkanRectVariants(const ContentContext& renderer,
++                                bool window,
++                                bool offscreen) const;
++
+   // Visible for testing
+   /// Copies the uniform data into the host buffer.
+   ///
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/command_queue_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/command_queue_vk.cc
+index 2fc3ffa..65a42ac 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/command_queue_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/command_queue_vk.cc
+@@ -23,6 +23,22 @@ CommandQueueVK::~CommandQueueVK() = default;
+ absl::Status CommandQueueVK::Submit(
+     const std::vector<std::shared_ptr<CommandBuffer>>& buffers,
+     const CompletionCallback& completion_callback) {
++  // Uploads and readbacks can bypass ContextVK::EnqueueCommandBuffer.
++  // Submit the earlier render passes before this direct submission.
++  if (!buffers.empty() &&
++      !ContextVK::DrainOffscreenBatchBeforeDirectSubmit(this)) {
++    if (completion_callback) {
++      completion_callback(CommandBuffer::Status::kError);
++    }
++    return absl::CancelledError(
++        "Failed to submit pending offscreen commands.");
++  }
++  return SubmitImpl(buffers, completion_callback);
++}
++
++absl::Status CommandQueueVK::SubmitImpl(
++    const std::vector<std::shared_ptr<CommandBuffer>>& buffers,
++    const CompletionCallback& completion_callback) {
+   if (buffers.empty()) {
+     return absl::Status(absl::StatusCode::kInvalidArgument,
+                         "No command buffers provided.");
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/command_queue_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/command_queue_vk.h
+index e913248..b77e5f3 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/command_queue_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/command_queue_vk.h
+@@ -26,6 +26,12 @@ class CommandQueueVK : public CommandQueue {
+       const CompletionCallback& completion_callback = {}) override;
+ 
+  private:
++  friend class ContextVK;
++
++  absl::Status SubmitImpl(
++      const std::vector<std::shared_ptr<CommandBuffer>>& buffers,
++      const CompletionCallback& completion_callback);
++
+   std::weak_ptr<ContextVK> context_;
+ 
+   CommandQueueVK(const CommandQueueVK&) = delete;
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.cc
+index 121af19..578292e 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.cc
+@@ -702,21 +702,75 @@ bool ContextVK::EnqueueCommandBuffer(
+   }
+ }
+ 
+-bool ContextVK::FlushCommandBuffers() {
+-  if (pending_command_buffers_.empty()) {
+-    return true;
++namespace {
++
++// Only the thread recording the offscreen sequence may defer its flushes.
++// Direct queue submissions from other threads never read the pending list.
++struct OffscreenSubmitBatch {
++  ContextVK* context = nullptr;
++  bool failed = false;
++};
++
++thread_local OffscreenSubmitBatch offscreen_submit_batch;
++
++}  // namespace
++
++bool ContextVK::BeginOffscreenSubmitBatch() {
++  if (!should_batch_cmd_buffers_ || offscreen_submit_batch.context ||
++      !pending_command_buffers_.empty()) {
++    return false;
+   }
++  offscreen_submit_batch.context = this;
++  return true;
++}
+ 
+-  if (should_batch_cmd_buffers_) {
+-    bool result = GetCommandQueue()->Submit(pending_command_buffers_).ok();
++bool ContextVK::EndOffscreenSubmitBatch() {
++  if (offscreen_submit_batch.context != this) {
++    return false;
++  }
++  const bool failed = offscreen_submit_batch.failed;
++  offscreen_submit_batch = {};
++  if (failed) {
+     pending_command_buffers_.clear();
+-    return result;
+-  } else {
++    return false;
++  }
++  return SubmitPendingCommandBuffers();
++}
++
++bool ContextVK::DrainOffscreenBatchBeforeDirectSubmit(
++    const CommandQueue* queue) {
++  auto* context = offscreen_submit_batch.context;
++  if (!context || context->command_queue_vk_.get() != queue) {
++    return true;
++  }
++  if (!offscreen_submit_batch.failed) {
++    offscreen_submit_batch.failed = !context->SubmitPendingCommandBuffers();
++  }
++  return !offscreen_submit_batch.failed;
++}
++
++bool ContextVK::FlushCommandBuffers() {
++  if (offscreen_submit_batch.context == this) {
++    return !offscreen_submit_batch.failed;
++  }
++  return SubmitPendingCommandBuffers();
++}
++
++bool ContextVK::SubmitPendingCommandBuffers() {
++  if (pending_command_buffers_.empty()) {
+     return true;
+   }
++
++  auto& queue = static_cast<CommandQueueVK&>(*command_queue_vk_);
++  const bool result = queue.SubmitImpl(pending_command_buffers_, {}).ok();
++  pending_command_buffers_.clear();
++  return result;
+ }
+ 
+ bool ContextVK::FinishQueue() {
++  if (!DrainOffscreenBatchBeforeDirectSubmit(command_queue_vk_.get())) {
++    return false;
++  }
+   GetIdleWaiter()->WaitIdle();
+   return true;
+ }
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.h
+index edf8b18..54cfa28 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.h
+@@ -277,6 +277,10 @@ class ContextVK final : public Context,
+   // | Context |
+   bool FlushCommandBuffers() override;
+ 
++  bool BeginOffscreenSubmitBatch();
++
++  bool EndOffscreenSubmitBatch();
++
+   // | Context |
+   [[nodiscard]] bool FinishQueue() override;
+ 
+@@ -287,6 +291,13 @@ class ContextVK final : public Context,
+   }
+ 
+  private:
++  friend class CommandQueueVK;
++
++  bool SubmitPendingCommandBuffers();
++
++  static bool DrainOffscreenBatchBeforeDirectSubmit(
++      const CommandQueue* queue);
++
+   struct DeviceHolderImpl : public DeviceHolderVK {
+     // |DeviceHolder|
+     const vk::Device& GetDevice() const override { return device.get(); }
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk_unittests.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk_unittests.cc
+index 9d1f6a9..6362db8 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk_unittests.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk_unittests.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include <algorithm>
+ #include <optional>
+ #include <string_view>
+ 
+@@ -12,6 +13,7 @@
+ #include "impeller/renderer/backend/vulkan/command_pool_vk.h"
+ #include "impeller/renderer/backend/vulkan/context_vk.h"
+ #include "impeller/renderer/backend/vulkan/test/mock_vulkan.h"
++#include "impeller/renderer/command_queue.h"
+ #include "vulkan/vulkan_core.h"
+ 
+ namespace impeller {
+@@ -353,6 +355,36 @@ TEST(ContextVKTest, BatchSubmitCommandBuffersOnArm) {
+                         "vkCreateFence") != functions->end());
+ }
+ 
++TEST(ContextVKTest, OffscreenBatchDefersFlushAndDrainsBeforeDirectSubmit) {
++  auto context = MockVulkanContextBuilder().Build();
++  ASSERT_TRUE(context);
++  const auto functions = GetMockVulkanFunctions(context->GetDevice());
++  const auto submit_count = [&] {
++    return std::count(functions->begin(), functions->end(), "vkQueueSubmit");
++  };
++  const auto initial_count = submit_count();
++
++  ASSERT_TRUE(context->BeginOffscreenSubmitBatch());
++  EXPECT_FALSE(context->BeginOffscreenSubmitBatch());
++  EXPECT_TRUE(context->EnqueueCommandBuffer(context->CreateCommandBuffer()));
++  EXPECT_TRUE(context->FlushCommandBuffers());
++  EXPECT_TRUE(context->EnqueueCommandBuffer(context->CreateCommandBuffer()));
++  EXPECT_TRUE(context->FlushCommandBuffers());
++  EXPECT_EQ(submit_count(), initial_count);
++  EXPECT_TRUE(context->EndOffscreenSubmitBatch());
++  EXPECT_EQ(submit_count(), initial_count + 1);
++
++  ASSERT_TRUE(context->BeginOffscreenSubmitBatch());
++  EXPECT_TRUE(context->EnqueueCommandBuffer(context->CreateCommandBuffer()));
++  EXPECT_TRUE(context->FlushCommandBuffers());
++  EXPECT_TRUE(context->GetCommandQueue()
++                  ->Submit({context->CreateCommandBuffer()})
++                  .ok());
++  EXPECT_EQ(submit_count(), initial_count + 3);
++  EXPECT_TRUE(context->EndOffscreenSubmitBatch());
++  EXPECT_EQ(submit_count(), initial_count + 3);
++}
++
+ TEST(ContextVKTest, BatchSubmitCommandBuffersOnNonArm) {
+   std::shared_ptr<ContextVK> context =
+       MockVulkanContextBuilder()
+@@ -490,6 +522,7 @@ TEST(ContextVKTest, CreateAcceptsKnownBadDriversByDefault) {
+   ASSERT_NE(context, nullptr);
+   EXPECT_TRUE(context->IsValid());
+   EXPECT_TRUE(context->GetDriverInfo()->IsKnownBadDriver());
++  EXPECT_FALSE(context->BeginOffscreenSubmitBatch());
+ }
+ 
+ }  // namespace testing
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/pipeline_cache_data_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/pipeline_cache_data_vk.cc
+index b101155..28d92de 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/pipeline_cache_data_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/pipeline_cache_data_vk.cc
+@@ -8,6 +8,12 @@
+ #include "impeller/base/allocation.h"
+ #include "impeller/base/validation.h"
+ 
++#if defined(FML_OS_ANDROID)
++#include <sys/file.h>
++
++#include "flutter/fml/eintr_wrapper.h"
++#endif
++
+ namespace impeller {
+ 
+ static constexpr const char* kPipelineCacheFileName =
+@@ -54,6 +60,15 @@ bool PipelineCacheDataPersist(const fml::UniqueFD& cache_directory,
+ 
+   fml::NonOwnedMapping allocation_mapping(
+       allocation->GetBuffer(), sizeof(PipelineCacheHeaderVK) + data_size);
++#if defined(FML_OS_ANDROID)
++  // Minion views may share this directory across Vulkan contexts and processes.
++  auto write_lock = fml::OpenFile(cache_directory, "flutter.impeller.vkcache.lock",
++                                   true, fml::FilePermission::kReadWrite);
++  if (!write_lock.is_valid() ||
++      FML_HANDLE_EINTR(flock(write_lock.get(), LOCK_EX)) != 0) {
++    return false;
++  }
++#endif
+   if (!fml::WriteAtomically(cache_directory, kPipelineCacheFileName,
+                             allocation_mapping)) {
+     VALIDATION_LOG << "Could not write cache file to disk.";
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.cc
+index 579bfa2..6847863 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.cc
+@@ -230,6 +230,9 @@ bool AHBSwapchainImplVK::Present(
+     return false;
+   }
+   const uint64_t present_id = next_present_id_++;
++  if (present_id == 1 && !cb_) {
++    transaction.EnableBackPressure(*control);
++  }
+   return transaction.Apply([texture, present_id, weak = weak_from_this()](
+                                ASurfaceTransactionStats* stats) {
+     auto thiz = weak.lock();
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.cc
+index d6fc990..9aa9b44 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.cc
+@@ -5,6 +5,7 @@
+ #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h"
+ 
+ #include "flutter/fml/trace_event.h"
++#include "impeller/renderer/backend/vulkan/capabilities_vk.h"
+ #include "impeller/renderer/backend/vulkan/context_vk.h"
+ #include "impeller/renderer/backend/vulkan/formats_vk.h"
+ #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_formats.h"
+@@ -17,6 +18,32 @@ bool AHBSwapchainVK::IsAvailableOnPlatform() {
+          android::HardwareBuffer::IsAvailableOnPlatform();
+ }
+ 
++std::shared_ptr<AHBSwapchainVK> AHBSwapchainVK::CreateForWindow(
++    const std::shared_ptr<Context>& context,
++    ANativeWindow* window,
++    const ISize& size) {
++  if (!context || !window || size.IsEmpty() || !IsAvailableOnPlatform()) {
++    return nullptr;
++  }
++  if (!CapabilitiesVK::Cast(*context->GetCapabilities())
++           .SupportsExternalSemaphoreExtensions()) {
++    return nullptr;
++  }
++  const auto& device = ContextVK::Cast(*context).GetDevice();
++  if (!device.getProcAddr("vkGetAndroidHardwareBufferPropertiesANDROID")) {
++    return nullptr;
++  }
++  auto surface_control = std::shared_ptr(
++      android::SurfaceControl::Create(window, "ImpellerSurface"));
++  if (!surface_control || !surface_control->IsValid()) {
++    return nullptr;
++  }
++  auto swapchain = std::shared_ptr<AHBSwapchainVK>(new AHBSwapchainVK(
++      context, surface_control, CreateTransactionCB{}, size,
++      /*enable_msaa=*/true));
++  return swapchain->IsValid() ? swapchain : nullptr;
++}
++
+ AHBSwapchainVK::AHBSwapchainVK(
+     const std::shared_ptr<Context>& context,
+     const std::shared_ptr<android::SurfaceControl>& surface_control,
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h
+index 7aa35f2..8ca01a2 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h
+@@ -35,6 +35,10 @@ using CreateTransactionCB = std::function<android::SurfaceTransaction()>;
+ class AHBSwapchainVK final : public SwapchainVK {
+  public:
+   static bool IsAvailableOnPlatform();
++  static std::shared_ptr<AHBSwapchainVK> CreateForWindow(
++      const std::shared_ptr<Context>& context,
++      ANativeWindow* window,
++      const ISize& size);
+ 
+   // |SwapchainVK|
+   ~AHBSwapchainVK() override;
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+index f0c4c16..daef7a9 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+@@ -529,7 +529,7 @@ bool KHRSwapchainImplVK::Present(
+       break;
+     default:
+       VALIDATION_LOG << "Could not present queue: " << vk::to_string(result);
+-      break;
++      return false;
+   }
+ 
+   return true;
 diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc
 index 286a9f4..5380918 100644
 --- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc
@@ -47,11 +471,101 @@ index 286a9f4..5380918 100644
    size_ = impl_->GetCurrentUnderlyingSurfaceSize().value_or(size_);
  #endif  // !FML_OS_ANDROID
  
+diff --git a/engine/src/flutter/impeller/runtime_stage/runtime_stage.cc b/engine/src/flutter/impeller/runtime_stage/runtime_stage.cc
+index 3f8e278..b1a626d 100644
+--- a/engine/src/flutter/impeller/runtime_stage/runtime_stage.cc
++++ b/engine/src/flutter/impeller/runtime_stage/runtime_stage.cc
+@@ -78,10 +78,7 @@ absl::StatusOr<RuntimeStage> RuntimeStage::Create(
+ 
+   auto* uniforms = runtime_stage->uniforms();
+ 
+-  // Note: image bindings are screwy and will always have the same offset.
+-  // track the binding of the UBO to determine where the image bindings go.
+-  // This is only guaranteed to give us the correct bindings if there is a
+-  // single sampler2D.
++  // Track the UBO slot for stages compiled before bindings were serialized.
+   std::optional<size_t> ubo_id;
+   if (uniforms) {
+     for (auto i = uniforms->begin(), end = uniforms->end(); i != end; i++) {
+@@ -136,7 +133,9 @@ absl::StatusOr<RuntimeStage> RuntimeStage::Create(
+   }
+   for (auto& uniform : stage.uniforms_) {
+     if (uniform.type == kSampledImage) {
+-      uniform.binding = binding;
++      if (uniform.binding == 0) {
++        uniform.binding = binding;
++      }
+       binding++;
+       if (ubo_id.has_value() && ubo_id.value() == binding) {
+         binding++;
+diff --git a/engine/src/flutter/impeller/toolkit/android/surface_transaction.cc b/engine/src/flutter/impeller/toolkit/android/surface_transaction.cc
+index 4e41b9e..d5aa9a6 100644
+--- a/engine/src/flutter/impeller/toolkit/android/surface_transaction.cc
++++ b/engine/src/flutter/impeller/toolkit/android/surface_transaction.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "flutter/impeller/toolkit/android/surface_transaction.h"
+ 
++#include "flutter/fml/native_library.h"
+ #include "flutter/impeller/toolkit/android/hardware_buffer.h"
+ #include "flutter/impeller/toolkit/android/surface_control.h"
+ #include "impeller/base/validation.h"
+@@ -26,6 +27,24 @@ bool SurfaceTransaction::IsValid() const {
+   return transaction_.is_valid();
+ }
+ 
++void SurfaceTransaction::EnableBackPressure(const SurfaceControl& control) {
++  if (!IsValid() || !control.IsValid()) {
++    return;
++  }
++  using EnableBackPressureProc =
++      decltype(&ASurfaceTransaction_setEnableBackPressure);
++  static const auto library = fml::NativeLibrary::Create("libandroid.so");
++  static const auto enable_back_pressure =
++      library ? library
++                    ->ResolveFunction<EnableBackPressureProc>(
++                        "ASurfaceTransaction_setEnableBackPressure")
++                    .value_or(nullptr)
++              : nullptr;
++  if (enable_back_pressure) {
++    enable_back_pressure(transaction_.get().tx, control.GetHandle(), true);
++  }
++}
++
+ struct TransactionInFlightData {
+   SurfaceTransaction::OnCompleteCallback callback;
+ };
+diff --git a/engine/src/flutter/impeller/toolkit/android/surface_transaction.h b/engine/src/flutter/impeller/toolkit/android/surface_transaction.h
+index 6c52b0b..0860415 100644
+--- a/engine/src/flutter/impeller/toolkit/android/surface_transaction.h
++++ b/engine/src/flutter/impeller/toolkit/android/surface_transaction.h
+@@ -99,6 +99,9 @@ class SurfaceTransaction {
+                                  const HardwareBuffer* buffer,
+                                  fml::UniqueFD acquire_fence = {});
+ 
++  // Keeps a later buffer from replacing an unpresented buffer on Android 31+.
++  void EnableBackPressure(const SurfaceControl& control);
++
+   //----------------------------------------------------------------------------
+   /// @brief      Encodes the updated background color of the surface control.
+   ///             The update will not be committed till the call to `Apply`
 diff --git a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
-index dddfeef..75e60cc 100644
+index dddfeef..8ea5161 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
 +++ b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
-@@ -199,10 +199,10 @@ zip_bundle("sdk") {
+@@ -93,6 +93,11 @@ impeller_component("interop") {
+     ":interop_base",
+     "backend",
+   ]
++
++  if (is_android) {
++    defines = [ "IMPELLER_MINION_RUNTIME_COMPILER=1" ]
++    deps = [ "../../compiler:compiler_lib" ]
++  }
+ }
+ 
+ impeller_component("shared_library") {
+@@ -199,10 +204,10 @@ zip_bundle("sdk") {
  
    output = "${zip_out_dir}/impeller_sdk.zip"
  
@@ -66,7 +580,7 @@ index dddfeef..75e60cc 100644
    if (is_linux || is_mac || is_win) {
      deps += [ "//flutter/impeller/compiler:impellerc" ]
    }
-@@ -261,7 +261,7 @@ zip_bundle("sdk") {
+@@ -261,7 +266,7 @@ zip_bundle("sdk") {
      ]
    }
  
@@ -75,61 +589,204 @@ index dddfeef..75e60cc 100644
      files += [
        {
          source =
+diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/context_vk.cc b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/context_vk.cc
+index aa28066..8acfca7 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/context_vk.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/context_vk.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "impeller/toolkit/interop/backend/vulkan/context_vk.h"
+ 
++#include "flutter/fml/file.h"
+ #include "flutter/fml/paths.h"
+ #include "impeller/entity/vk/entity_shaders_vk.h"
+ #include "impeller/entity/vk/framebuffer_blend_shaders_vk.h"
+@@ -41,14 +42,18 @@ ContextVKGetInstanceProcAddress(VkInstance instance, const char* proc_name) {
+   return nullptr;
+ }
+ 
+-ScopedObject<Context> ContextVK::Create(const Settings& settings) {
++ScopedObject<Context> ContextVK::Create(const Settings& settings,
++                                        const char* cache_directory) {
+   if (!settings.IsValid()) {
+     VALIDATION_LOG << "Invalid settings for Vulkan context creation.";
+     return {};
+   }
+   impeller::ContextVK::Settings impeller_settings;
+   impeller_settings.shader_libraries_data = CreateShaderLibraryMappings();
+-  impeller_settings.cache_directory = fml::paths::GetCachesDirectory();
++  impeller_settings.cache_directory =
++      cache_directory ? fml::OpenDirectory(cache_directory, false,
++                                            fml::FilePermission::kRead)
++                      : fml::paths::GetCachesDirectory();
+   impeller_settings.enable_validation = settings.enable_validation;
+   sContextVKProcAddressCallback = settings.instance_proc_address_callback;
+   impeller_settings.proc_address_callback = ContextVKGetInstanceProcAddress;
+diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/context_vk.h b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/context_vk.h
+index 7964c23..1b198f9 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/context_vk.h
++++ b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/context_vk.h
+@@ -24,7 +24,8 @@ class ContextVK final : public Context {
+     bool IsValid() const;
+   };
+ 
+-  static ScopedObject<Context> Create(const Settings& settings);
++  static ScopedObject<Context> Create(const Settings& settings,
++                                      const char* cache_directory = nullptr);
+ 
+   static ScopedObject<Context> Create(
+       std::shared_ptr<impeller::Context> context);
 diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
-index ffd91ff..a8c5611 100644
+index ffd91ff..743746c 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
 +++ b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
-@@ -8,7 +8,9 @@
+@@ -5,11 +5,19 @@
+ #include "impeller/toolkit/interop/backend/vulkan/swapchain_vk.h"
+ 
+ #include "impeller/renderer/backend/vulkan/context_vk.h"
++#include "impeller/renderer/backend/vulkan/pipeline_library_vk.h"
++#include "impeller/renderer/backend/vulkan/surface_context_vk.h"
++#include "impeller/toolkit/interop/backend/vulkan/context_vk.h"
++
++#if FML_OS_ANDROID
++#include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_vk.h"
++#endif
  
  namespace impeller::interop {
  
 -SwapchainVK::SwapchainVK(Context& context, VkSurfaceKHR c_surface)
+-    : context_(Ref(&context)) {
 +SwapchainVK::SwapchainVK(Context& context,
 +                         VkSurfaceKHR c_surface,
-+                         const ISize& size)
-     : context_(Ref(&context)) {
++                         const ISize& size) {
    if (!context.IsVulkan()) {
      VALIDATION_LOG << "Context is not Vulkan.";
-@@ -25,10 +27,8 @@ SwapchainVK::SwapchainVK(Context& context, VkSurfaceKHR c_surface)
-   auto surface = vk::UniqueSurfaceKHR(
-       vk::SurfaceKHR{c_surface},
-       impeller::ContextVK::Cast(*context_->GetContext()).GetInstance());
+     return;
+@@ -20,26 +28,65 @@ SwapchainVK::SwapchainVK(Context& context, VkSurfaceKHR c_surface)
+     return;
+   }
+ 
+-  // Creating a unique object from a raw handle requires fetching the owner
+-  // manually.
+-  auto surface = vk::UniqueSurfaceKHR(
+-      vk::SurfaceKHR{c_surface},
+-      impeller::ContextVK::Cast(*context_->GetContext()).GetInstance());
 -  auto swapchain = impeller::SwapchainVK::Create(context.GetContext(),  //
 -                                                 std::move(surface),    //
 -                                                 ISize::MakeWH(1, 1)    //
 -  );
-+  auto swapchain =
-+      impeller::SwapchainVK::Create(context.GetContext(), std::move(surface), size);
-   if (!swapchain) {
+-  if (!swapchain) {
++  auto& device_context = impeller::ContextVK::Cast(*context.GetContext());
++  auto surface = vk::UniqueSurfaceKHR(vk::SurfaceKHR{c_surface},
++                                      device_context.GetInstance());
++  auto surface_context = device_context.CreateSurfaceContext();
++  if (!surface_context->SetWindowSurface(std::move(surface), size)) {
      VALIDATION_LOG << "Could not create Vulkan swapchain.";
      return;
-@@ -42,6 +42,12 @@ bool SwapchainVK::IsValid() const {
-   return swapchain_ && swapchain_->IsValid();
+   }
+-  swapchain_ = std::move(swapchain);
++  AttachSurfaceContext(std::move(surface_context));
++}
++
++#if FML_OS_ANDROID
++SwapchainVK::SwapchainVK(Context& context,
++                         ANativeWindow* window,
++                         const ISize& size) {
++  if (!context.IsVulkan()) {
++    return;
++  }
++  const auto device_context = context.GetContext();
++  auto swapchain =
++      AHBSwapchainVK::CreateForWindow(device_context, window, size);
++  if (!swapchain) {
++    return;
++  }
++  auto surface_context =
++      impeller::ContextVK::Cast(*device_context).CreateSurfaceContext();
++  if (surface_context->SetSwapchain(std::move(swapchain))) {
++    AttachSurfaceContext(std::move(surface_context));
++  }
  }
++#endif
  
-+void SwapchainVK::SetSize(const ISize& size) {
-+  if (IsValid()) {
-+    swapchain_->UpdateSurfaceSize(size);
+-SwapchainVK::~SwapchainVK() = default;
++void SwapchainVK::AttachSurfaceContext(
++    std::shared_ptr<impeller::SurfaceContextVK> surface_context) {
++  // Final onscreen commands belong to this window's swapchain. Its submit
++  // waits for the acquired image before executing those commands.
++  context_ = ContextVK::Create(surface_context);
++  if (context_) {
++    surface_context_ = std::move(surface_context);
 +  }
 +}
 +
++SwapchainVK::~SwapchainVK() {
++  if (!context_) {
++    return;
++  }
++  if (auto pipelines = context_->GetContext()->GetPipelineLibrary()) {
++    impeller::PipelineLibraryVK::Cast(*pipelines).PersistPipelineCacheToDisk();
++  }
++}
+ 
+ bool SwapchainVK::IsValid() const {
+-  return swapchain_ && swapchain_->IsValid();
++  return surface_context_ && context_->IsValid();
++}
++
++void SwapchainVK::SetSize(const ISize& size) {
++  if (IsValid()) {
++    surface_context_->UpdateSurfaceSize(size);
++  }
+ }
+ 
  ScopedObject<SurfaceVK> SwapchainVK::AcquireNextSurface() {
-   if (!IsValid()) {
+@@ -47,10 +94,7 @@ ScopedObject<SurfaceVK> SwapchainVK::AcquireNextSurface() {
+     return nullptr;
+   }
+ 
+-  auto& context_vk = impeller::ContextVK::Cast(*context_->GetContext());
+-  context_vk.DisposeThreadLocalCachedResources();
+-
+-  auto impeller_surface = swapchain_->AcquireNextDrawable();
++  auto impeller_surface = surface_context_->AcquireNextSurface();
+   if (!impeller_surface) {
+     VALIDATION_LOG << "Could not acquire next drawable.";
      return nullptr;
 diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
-index 610af59..bc1915e 100644
+index 610af59..a6ae721 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
 +++ b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
-@@ -17,7 +17,7 @@ class SwapchainVK final
+@@ -5,19 +5,26 @@
+ #ifndef FLUTTER_IMPELLER_TOOLKIT_INTEROP_BACKEND_VULKAN_SWAPCHAIN_VK_H_
+ #define FLUTTER_IMPELLER_TOOLKIT_INTEROP_BACKEND_VULKAN_SWAPCHAIN_VK_H_
+ 
+-#include "impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h"
++#include "impeller/renderer/backend/vulkan/vk.h"
+ #include "impeller/toolkit/interop/backend/vulkan/surface_vk.h"
+ #include "impeller/toolkit/interop/context.h"
+ #include "impeller/toolkit/interop/impeller.h"
+ #include "impeller/toolkit/interop/object.h"
+ 
++namespace impeller {
++class SurfaceContextVK;
++}
++
+ namespace impeller::interop {
+ 
+ class SwapchainVK final
      : public Object<SwapchainVK,
                      IMPELLER_INTERNAL_HANDLE_NAME(ImpellerVulkanSwapchain)> {
   public:
 -  SwapchainVK(Context& context, VkSurfaceKHR surface);
 +  SwapchainVK(Context& context, VkSurfaceKHR surface, const ISize& size);
++#if FML_OS_ANDROID
++  SwapchainVK(Context& context, ANativeWindow* window, const ISize& size);
++#endif
  
    ~SwapchainVK();
  
-@@ -27,6 +27,7 @@ class SwapchainVK final
+@@ -27,11 +34,14 @@ class SwapchainVK final
  
    SwapchainVK& operator=(const SwapchainVK&) = delete;
  
@@ -137,8 +794,16 @@ index 610af59..bc1915e 100644
    ScopedObject<SurfaceVK> AcquireNextSurface();
  
   private:
++  void AttachSurfaceContext(std::shared_ptr<impeller::SurfaceContextVK> context);
++
+   ScopedObject<Context> context_;
+-  std::shared_ptr<impeller::SwapchainVK> swapchain_;
++  std::shared_ptr<impeller::SurfaceContextVK> surface_context_;
+ };
+ 
+ }  // namespace impeller::interop
 diff --git a/engine/src/flutter/impeller/toolkit/interop/formats.h b/engine/src/flutter/impeller/toolkit/interop/formats.h
-index 9140dd2..9f6c669 100644
+index 9140dd2..f752cce 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/formats.h
 +++ b/engine/src/flutter/impeller/toolkit/interop/formats.h
 @@ -12,7 +12,10 @@
@@ -152,7 +817,16 @@ index 9140dd2..9f6c669 100644
  #include "impeller/entity/entity.h"
  #include "impeller/geometry/color.h"
  #include "impeller/geometry/matrix.h"
-@@ -518,6 +521,65 @@ constexpr txt::TextDirection ToTxtType(ImpellerTextDirection direction) {
+@@ -409,6 +412,8 @@ constexpr PixelFormat ToImpellerType(ImpellerPixelFormat format) {
+   switch (format) {
+     case kImpellerPixelFormatRGBA8888:
+       return PixelFormat::kR8G8B8A8UNormInt;
++    case kImpellerPixelFormatRGBA32Float:
++      return PixelFormat::kR32G32B32A32Float;
+   }
+   return PixelFormat::kR8G8B8A8UNormInt;
+ }
+@@ -518,6 +523,65 @@ constexpr txt::TextDirection ToTxtType(ImpellerTextDirection direction) {
    return txt::TextDirection::ltr;
  }
  
@@ -219,10 +893,147 @@ index 9140dd2..9f6c669 100644
  
  #endif  // FLUTTER_IMPELLER_TOOLKIT_INTEROP_FORMATS_H_
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-index 601df5c..63d114c 100644
+index 601df5c..2a9bd72 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-@@ -198,17 +198,44 @@ ImpellerVulkanSwapchain ImpellerVulkanSwapchainCreateNew(
+@@ -10,6 +10,19 @@
+ 
+ #include "flutter/fml/mapping.h"
+ #include "impeller/base/validation.h"
++#if defined(IMPELLER_MINION_RUNTIME_COMPILER)
++#include <fcntl.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++
++#include <cstring>
++#include <vector>
++
++#include "flutter/fml/eintr_wrapper.h"
++#include "flutter/fml/file.h"
++#include "impeller/compiler/compiler.h"
++#include "impeller/compiler/runtime_stage_data.h"
++#endif
+ #include "impeller/geometry/scalar.h"
+ #include "impeller/renderer/backend/gles/context_gles.h"
+ #include "impeller/renderer/backend/gles/texture_gles.h"
+@@ -46,11 +59,53 @@
+ #endif  // IMPELLER_ENABLE_METAL
+ 
+ #if IMPELLER_ENABLE_VULKAN
++#include "impeller/entity/contents/runtime_effect_contents.h"
++#include "impeller/renderer/backend/vulkan/context_vk.h"
++#include "impeller/renderer/backend/vulkan/pipeline_library_vk.h"
+ #include "impeller/toolkit/interop/backend/vulkan/context_vk.h"
+ #include "impeller/toolkit/interop/backend/vulkan/surface_vk.h"
+ #include "impeller/toolkit/interop/backend/vulkan/swapchain_vk.h"
+ #endif  // IMPELLER_ENABLE_VULKAN
+ 
++#if IMPELLER_ENABLE_VULKAN
++namespace impeller {
++
++bool RuntimeEffectContents::PrepareVulkanRectVariants(
++    const ContentContext& renderer,
++    bool window,
++    bool offscreen) const {
++  if (!RegisterShader(renderer)) {
++    return false;
++  }
++  ContentContextOptions options;
++  options.sample_count = SampleCount::kCount4;
++  options.color_attachment_pixel_format =
++      renderer.GetContext()->GetCapabilities()->GetDefaultColorFormat();
++  options.depth_compare = CompareFunction::kGreaterEqual;
++  options.primitive_type = PrimitiveType::kTriangleStrip;
++
++  auto scratch = options;
++  scratch.sample_count = SampleCount::kCount1;
++  scratch.color_attachment_pixel_format = PixelFormat::kR8G8B8A8UNormInt;
++
++  // Queue both descriptors first. The following lookups find those futures
++  // and wait outside the Vulkan pipeline library lock.
++  if (window) {
++    CreatePipeline(renderer, options, /*async=*/true);
++  }
++  if (offscreen) {
++    CreatePipeline(renderer, scratch, /*async=*/true);
++  }
++  const bool window_ready =
++      !window || CreatePipeline(renderer, options, /*async=*/false) != nullptr;
++  const bool offscreen_ready =
++      !offscreen || CreatePipeline(renderer, scratch, /*async=*/false) != nullptr;
++  return window_ready && offscreen_ready;
++}
++
++}  // namespace impeller
++#endif  // IMPELLER_ENABLE_VULKAN
++
+ namespace impeller::interop {
+ 
+ #define DEFINE_PEER_GETTER(cxx_type, c_type)    \
+@@ -75,7 +130,9 @@ DEFINE_PEER_GETTER(ParagraphStyle, ImpellerParagraphStyle);
+ DEFINE_PEER_GETTER(Path, ImpellerPath);
+ DEFINE_PEER_GETTER(PathBuilder, ImpellerPathBuilder);
+ DEFINE_PEER_GETTER(Surface, ImpellerSurface);
++#if IMPELLER_ENABLE_VULKAN
+ DEFINE_PEER_GETTER(SwapchainVK, ImpellerVulkanSwapchain);
++#endif
+ DEFINE_PEER_GETTER(Texture, ImpellerTexture);
+ DEFINE_PEER_GETTER(TypographyContext, ImpellerTypographyContext);
+ 
+@@ -151,11 +208,21 @@ ImpellerContextCreateMetalNew(uint32_t version) {
+ IMPELLER_EXTERN_C ImpellerContext
+ ImpellerContextCreateVulkanNew(uint32_t version,
+                                const ImpellerContextVulkanSettings* settings) {
++  return ImpellerContextCreateVulkanWithCacheDirectoryNew(version, settings,
++                                                         nullptr);
++}
++
++IMPELLER_EXTERN_C ImpellerContext
++ImpellerContextCreateVulkanWithCacheDirectoryNew(
++    uint32_t version,
++    const ImpellerContextVulkanSettings* settings,
++    [[maybe_unused]] const char* cache_directory) {
+   if (!CheckVersion(version)) {
+     return nullptr;
+   }
+ #if IMPELLER_ENABLE_VULKAN
+-  auto context = ContextVK::Create(ContextVK::Settings(*settings));
++  auto context =
++      ContextVK::Create(ContextVK::Settings(*settings), cache_directory);
+   if (!context || !context->IsValid()) {
+     VALIDATION_LOG << "Could not create valid context.";
+     return nullptr;
+@@ -177,6 +244,20 @@ void ImpellerContextRelease(ImpellerContext context) {
+   ObjectBase::SafeRelease(context);
+ }
+ 
++IMPELLER_EXTERN_C
++void ImpellerContextPersistVulkanPipelineCache(ImpellerContext context) {
++#if IMPELLER_ENABLE_VULKAN
++  auto peer = GetPeer(context);
++  if (peer && peer->IsVulkan()) {
++    if (auto pipelines = peer->GetContext()->GetPipelineLibrary()) {
++      PipelineLibraryVK::Cast(*pipelines).PersistPipelineCacheToDisk();
++    }
++  }
++#else
++  (void)context;
++#endif
++}
++
+ IMPELLER_EXTERN_C
+ bool ImpellerContextGetVulkanInfo(ImpellerContext IMPELLER_NONNULL context,
+                                   ImpellerContextVulkanInfo* out_vulkan_info) {
+@@ -189,7 +270,7 @@ bool ImpellerContextGetVulkanInfo(ImpellerContext IMPELLER_NONNULL context,
+       ->GetInfo(*out_vulkan_info);
+ #else   // IMPELLER_ENABLE_VULKAN
+   VALIDATION_LOG << "Vulkan not available.";
+-  return nullptr;
++  return false;
+ #endif  // IMPELLER_ENABLE_VULKAN
+ }
+ 
+@@ -198,17 +279,60 @@ ImpellerVulkanSwapchain ImpellerVulkanSwapchainCreateNew(
      ImpellerContext context,
      void* vulkan_surface_khr) {
  #if IMPELLER_ENABLE_VULKAN
@@ -260,6 +1071,22 @@ index 601df5c..63d114c 100644
 +}
 +
 +IMPELLER_EXTERN_C
++ImpellerVulkanSwapchain ImpellerVulkanSwapchainCreateAHBNew(
++    ImpellerContext context,
++    void* android_window,
++    const ImpellerISize* size) {
++#if IMPELLER_ENABLE_VULKAN && FML_OS_ANDROID
++  auto swapchain =
++      Create<SwapchainVK>(*GetPeer(context),
++                          static_cast<ANativeWindow*>(android_window),
++                          ISize::MakeWH(size->width, size->height));
++  return swapchain.Leak();
++#else
++  return nullptr;
++#endif
++}
++
++IMPELLER_EXTERN_C
 +void ImpellerVulkanSwapchainSetSize(ImpellerVulkanSwapchain swapchain,
 +                                   const ImpellerISize* size) {
 +#if IMPELLER_ENABLE_VULKAN
@@ -272,7 +1099,82 @@ index 601df5c..63d114c 100644
  IMPELLER_EXTERN_C
  void ImpellerVulkanSwapchainRetain(ImpellerVulkanSwapchain swapchain) {
    ObjectBase::SafeRetain(swapchain);
-@@ -1231,6 +1258,64 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle paragraph_style,
+@@ -222,7 +346,11 @@ void ImpellerVulkanSwapchainRelease(ImpellerVulkanSwapchain swapchain) {
+ IMPELLER_EXTERN_C
+ ImpellerSurface ImpellerVulkanSwapchainAcquireNextSurfaceNew(
+     ImpellerVulkanSwapchain swapchain) {
++#if IMPELLER_ENABLE_VULKAN
+   return GetPeer(swapchain)->AcquireNextSurface().Leak();
++#else
++  return nullptr;
++#endif
+ }
+ 
+ IMPELLER_EXTERN_C ImpellerDisplayListBuilder
+@@ -728,6 +856,15 @@ void ImpellerDisplayListBuilderDrawDisplayList(
+   GetPeer(builder)->DrawDisplayList(*GetPeer(display_list), opacity);
+ }
+ 
++IMPELLER_EXTERN_C
++ImpellerSurface ImpellerSurfaceCreateVulkanOffscreenNew(
++    ImpellerContext context,
++    const ImpellerISize* size,
++    ImpellerTexture* color_texture) {
++  return Surface::MakeVulkanOffscreen(*GetPeer(context), ToImpellerType(*size),
++                                     *color_texture).Leak();
++}
++
+ IMPELLER_EXTERN_C
+ ImpellerSurface ImpellerSurfaceCreateWrappedFBONew(ImpellerContext context,
+                                                    uint64_t fbo,
+@@ -780,6 +917,46 @@ bool ImpellerSurfaceDrawDisplayList(ImpellerSurface surface,
+   return GetPeer(surface)->DrawDisplayList(*GetPeer(display_list));
+ }
+ 
++IMPELLER_EXTERN_C
++bool ImpellerSurfaceDrawVulkanOffscreenPass(
++    ImpellerSurface surface, ImpellerDisplayList display_list) {
++  return GetPeer(surface)->DrawVulkanOffscreenPass(*GetPeer(display_list));
++}
++
++IMPELLER_EXTERN_C
++void ImpellerContextFinishVulkanOffscreenPasses(ImpellerContext context) {
++  auto* peer = GetPeer(context);
++  if (peer && peer->IsVulkan()) {
++    peer->GetAiksContext().GetContentContext().ResetTransientsBuffers();
++  }
++}
++
++IMPELLER_EXTERN_C
++bool ImpellerContextBeginVulkanOffscreenBatch(
++    [[maybe_unused]] ImpellerContext context) {
++#if IMPELLER_ENABLE_VULKAN
++  auto* peer = GetPeer(context);
++  return peer && peer->IsVulkan() &&
++         impeller::ContextVK::Cast(*peer->GetContext())
++             .BeginOffscreenSubmitBatch();
++#else
++  return false;
++#endif
++}
++
++IMPELLER_EXTERN_C
++bool ImpellerContextSubmitVulkanOffscreenBatch(
++    [[maybe_unused]] ImpellerContext context) {
++#if IMPELLER_ENABLE_VULKAN
++  auto* peer = GetPeer(context);
++  return peer && peer->IsVulkan() &&
++         impeller::ContextVK::Cast(*peer->GetContext())
++             .EndOffscreenSubmitBatch();
++#else
++  return false;
++#endif
++}
++
+ IMPELLER_EXTERN_C
+ bool ImpellerSurfacePresent(ImpellerSurface surface) {
+   return GetPeer(surface)->Present();
+@@ -1231,6 +1408,64 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle paragraph_style,
    GetPeer(paragraph_style)->SetEllipsis(ReadString(ellipsis));
  }
  
@@ -337,7 +1239,7 @@ index 601df5c..63d114c 100644
  IMPELLER_EXTERN_C
  void ImpellerDisplayListBuilderDrawParagraph(ImpellerDisplayListBuilder builder,
                                               ImpellerParagraph paragraph,
-@@ -1310,6 +1395,13 @@ ImpellerParagraph ImpellerParagraphBuilderBuildParagraphNew(
+@@ -1310,6 +1545,13 @@ ImpellerParagraph ImpellerParagraphBuilderBuildParagraphNew(
    return GetPeer(paragraph_builder)->Build(width).Leak();
  }
  
@@ -351,7 +1253,7 @@ index 601df5c..63d114c 100644
  IMPELLER_EXTERN_C
  void ImpellerParagraphRetain(ImpellerParagraph paragraph) {
    ObjectBase::SafeRetain(paragraph);
-@@ -1367,6 +1459,37 @@ void ImpellerParagraphGetWordBoundary(ImpellerParagraph paragraph,
+@@ -1367,6 +1609,37 @@ void ImpellerParagraphGetWordBoundary(ImpellerParagraph paragraph,
    *out_range = GetPeer(paragraph)->GetWordBoundary(code_unit_index);
  }
  
@@ -389,8 +1291,247 @@ index 601df5c..63d114c 100644
  IMPELLER_EXTERN_C
  ImpellerTypographyContext ImpellerTypographyContextNew() {
    auto context = Create<TypographyContext>();
+@@ -1592,6 +1865,238 @@ ImpellerFragmentProgram ImpellerFragmentProgramNew(
+   return program.Leak();
+ }
+ 
++#if defined(IMPELLER_MINION_RUNTIME_COMPILER)
++namespace {
++
++constexpr size_t kStageCacheSlots = 128;
++constexpr size_t kMaxStageCacheEntry = 512 * 1024;
++
++uint64_t StageCacheHash(const uint8_t* bytes, size_t length) {
++  uint64_t hash = 14695981039346656037ULL;
++  for (size_t i = 0; i < length; i++) {
++    hash = (hash ^ bytes[i]) * 1099511628211ULL;
++  }
++  return hash;
++}
++
++// A slot stores the exact transformed GLSL and a checksum of the IPLR bytes.
++// A collision evicts a slot and cannot substitute another shader.
++class VulkanStageCache {
++ public:
++  VulkanStageCache(const char* directory,
++                   const uint8_t* source,
++                   size_t length)
++      : source_(source), length_(length) {
++    if (!directory || length == 0 ||
++        length >= kMaxStageCacheEntry - sizeof(Header)) {
++      return;
++    }
++    const auto root =
++        fml::OpenDirectory(directory, false, fml::FilePermission::kRead);
++    if (root.is_valid()) {
++      constexpr char kDirectory[] = "minion-runtime-stages-v1";
++      // Open the directory even if another worker created it concurrently.
++      mkdirat(root.get(), kDirectory, S_IRWXU);
++      directory_ = fml::OpenDirectoryReadOnly(root, kDirectory);
++      slot_ = std::to_string(StageCacheHash(source, length) % kStageCacheSlots);
++    }
++  }
++
++  std::shared_ptr<fml::Mapping> Read() const {
++    if (!directory_.is_valid()) {
++      return nullptr;
++    }
++    const auto file = fml::FileMapping::CreateReadOnly(directory_, slot_);
++    const auto offset = sizeof(Header) + length_;
++    if (!file || file->GetSize() < offset + 8 ||
++        file->GetSize() > kMaxStageCacheEntry) {
++      return nullptr;
++    }
++    const auto* data = file->GetMapping();
++    Header header;
++    std::memcpy(&header, data, sizeof(header));
++    const auto* stage = data + offset;
++    const auto size = file->GetSize() - offset;
++    if (header.source_length != length_ ||
++        std::memcmp(data + sizeof(Header), source_, length_) != 0 ||
++        header.stage_hash != StageCacheHash(stage, size)) {
++      return nullptr;
++    }
++    return std::make_shared<fml::MallocMapping>(
++        fml::MallocMapping::Copy(stage, size));
++  }
++
++  void Write(const fml::Mapping& stage) const {
++    if (!directory_.is_valid()) {
++      return;
++    }
++    const auto offset = sizeof(Header) + length_;
++    if (stage.GetSize() > kMaxStageCacheEntry - offset) {
++      return;
++    }
++    std::vector<uint8_t> bytes(offset + stage.GetSize());
++    const Header header{length_,
++                        StageCacheHash(stage.GetMapping(), stage.GetSize())};
++    std::memcpy(bytes.data(), &header, sizeof(header));
++    std::memcpy(bytes.data() + sizeof(header), source_, length_);
++    std::memcpy(bytes.data() + offset, stage.GetMapping(), stage.GetSize());
++    // Flutter's atomic writer uses a fixed temporary name per slot. Serialize
++    // the write across workers and app processes while compilation stays parallel.
++    fml::UniqueFD lock(FML_HANDLE_EINTR(openat(directory_.get(), "write.lock",
++                                              O_CREAT | O_RDWR | O_CLOEXEC,
++                                              S_IRUSR | S_IWUSR)));
++    if (lock.is_valid() && FML_HANDLE_EINTR(flock(lock.get(), LOCK_EX)) == 0) {
++      fml::WriteAtomically(directory_, slot_.c_str(),
++                           fml::DataMapping(std::move(bytes)));
++    }
++  }
++
++ private:
++  struct Header {
++    uint64_t source_length;
++    uint64_t stage_hash;
++  };
++
++  const uint8_t* source_;
++  size_t length_;
++  fml::UniqueFD directory_;
++  std::string slot_;
++};
++
++}  // namespace
++#endif
++
++IMPELLER_EXTERN_C
++ImpellerFragmentProgram ImpellerFragmentProgramCompileVulkanNew(
++    const uint8_t* source,
++    size_t source_length,
++    ImpellerFragmentDiagnosticCallback on_error,
++    void* user_data) {
++  return ImpellerFragmentProgramCompileVulkanCachedNew(
++      source, source_length, nullptr, on_error, user_data);
++}
++
++IMPELLER_EXTERN_C
++ImpellerFragmentProgram ImpellerFragmentProgramCompileVulkanCachedNew(
++    const uint8_t* source,
++    size_t source_length,
++    const char* cache_directory,
++    ImpellerFragmentDiagnosticCallback on_error,
++    void* user_data) {
++#if defined(IMPELLER_MINION_RUNTIME_COMPILER)
++  if (source_length == 0) {
++    if (on_error) {
++      on_error("Empty GLSL fragment source.", user_data);
++    }
++    return nullptr;
++  }
++
++  const VulkanStageCache cache(cache_directory, source, source_length);
++  if (auto cached = cache.Read()) {
++    auto program = Create<FragmentProgram>(std::move(cached));
++    if (program->IsValid()) {
++      return program.Leak();
++    }
++  }
++
++  using namespace impeller::compiler;
++  SourceOptions options("minion_runtime.frag", SourceType::kFragmentShader);
++  options.source_language = SourceLanguage::kGLSL;
++  options.target_platform = TargetPlatform::kRuntimeStageVulkan;
++  options.entry_point_name = "minion_runtime_fragment_main";
++  Reflector::Options reflection;
++  reflection.target_platform = options.target_platform;
++  reflection.entry_point_name = options.entry_point_name;
++  reflection.shader_name = "minion_runtime";
++
++  auto source_data = std::make_shared<fml::NonOwnedMapping>(source, source_length);
++  Compiler compiler(source_data, options, std::move(reflection));
++  if (!compiler.IsValid()) {
++    if (on_error) {
++      on_error(compiler.GetErrorMessages().c_str(), user_data);
++    }
++    return nullptr;
++  }
++
++  RuntimeStageData stages;
++  auto stage = compiler.GetReflector()->GetRuntimeStageShaderData();
++  if (stage) {
++    stages.AddShader(stage);
++    auto mapping = stages.CreateMapping();
++    auto program = Create<FragmentProgram>(mapping);
++    if (program->IsValid()) {
++      cache.Write(*mapping);
++      return program.Leak();
++    }
++  }
++  if (on_error) {
++    on_error("Could not package the compiled Vulkan runtime stage.", user_data);
++  }
++#else
++  (void)cache_directory;
++  if (on_error) {
++    on_error("This SDK does not include the Vulkan fragment compiler.", user_data);
++  }
++#endif
++  return nullptr;
++}
++
++IMPELLER_EXTERN_C
++bool ImpellerFragmentProgramVisitVulkanBindings(
++    ImpellerFragmentProgram fragment_program,
++    ImpellerFragmentBindingCallback visit,
++    void* user_data) {
++  auto stage = GetPeer(fragment_program)->FindRuntimeStage(
++      RuntimeStageBackend::kVulkan);
++  if (!stage || stage->GetShaderStage() != RuntimeShaderStage::kFragment) {
++    return false;
++  }
++  for (const auto& uniform : stage->GetUniforms()) {
++    if (uniform.type == kSampledImage) {
++      visit(uniform.name.c_str(), 0, user_data);
++    } else if (uniform.type == kStruct) {
++      for (const auto& field : uniform.struct_fields) {
++        visit(field.name.c_str(), field.byte_size / sizeof(float), user_data);
++      }
++    }
++  }
++  return true;
++}
++
++IMPELLER_EXTERN_C
++bool ImpellerFragmentProgramPrepareVulkanRect(
++    ImpellerContext context,
++    ImpellerFragmentProgram fragment_program,
++    bool offscreen) {
++  return ImpellerFragmentProgramPrepareVulkanRectVariants(
++      context, fragment_program, !offscreen, offscreen);
++}
++
++IMPELLER_EXTERN_C
++bool ImpellerFragmentProgramPrepareVulkanRectVariants(
++    ImpellerContext context,
++    ImpellerFragmentProgram fragment_program,
++    bool window,
++    bool offscreen) {
++#if IMPELLER_ENABLE_VULKAN
++  auto* peer = GetPeer(context);
++  if (!peer || !peer->IsVulkan() || !fragment_program) {
++    return false;
++  }
++  auto stage = GetPeer(fragment_program)->FindRuntimeStage(
++      RuntimeStageBackend::kVulkan);
++  if (!stage) {
++    return false;
++  }
++  RuntimeEffectContents contents(/*geometry=*/nullptr);
++  contents.SetRuntimeStage(std::move(stage));
++  return contents.PrepareVulkanRectVariants(
++      peer->GetAiksContext().GetContentContext(), window, offscreen);
++#else
++  return false;
++#endif
++}
++
+ IMPELLER_EXTERN_C
+ void ImpellerFragmentProgramRetain(ImpellerFragmentProgram fragment_program) {
+   ObjectBase::SafeRetain(fragment_program);
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
-index 440f83a..ba60003 100644
+index 440f83a..57dbc46 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
 @@ -85,6 +85,14 @@ IMPELLER_EXTERN_C_BEGIN
@@ -403,7 +1544,7 @@ index 440f83a..ba60003 100644
 +/// can still compile against the stock SDK. The value grows when the
 +/// extensions change.
 +///
-+#define IMPELLER_MINION_EXTENSIONS 2
++#define IMPELLER_MINION_EXTENSIONS 8
 +
  //------------------------------------------------------------------------------
  /// The current Impeller API version.
@@ -419,7 +1560,15 @@ index 440f83a..ba60003 100644
  /// building blocks.
  ///
  /// Paths are created using path builder that allow for the configuration of the
-@@ -496,6 +504,53 @@ typedef enum ImpellerTextDecorationStyle {
+@@ -423,6 +431,7 @@ typedef enum ImpellerStrokeJoin {
+ 
+ typedef enum ImpellerPixelFormat {
+   kImpellerPixelFormatRGBA8888,
++  kImpellerPixelFormatRGBA32Float,
+ } ImpellerPixelFormat;
+ 
+ typedef enum ImpellerTextureSampling {
+@@ -496,6 +505,53 @@ typedef enum ImpellerTextDecorationStyle {
    kImpellerTextDecorationStyleWavy,
  } ImpellerTextDecorationStyle;
  
@@ -473,7 +1622,7 @@ index 440f83a..ba60003 100644
  //------------------------------------------------------------------------------
  // Non-opaque structs
  // -----------------------------------------------------------------------------
-@@ -655,6 +710,28 @@ typedef struct ImpellerTextDecoration {
+@@ -655,6 +711,28 @@ typedef struct ImpellerTextDecoration {
    float thickness_multiplier;
  } ImpellerTextDecoration;
  
@@ -502,7 +1651,26 @@ index 440f83a..ba60003 100644
  //------------------------------------------------------------------------------
  // Version
  //------------------------------------------------------------------------------
-@@ -782,6 +859,26 @@ bool ImpellerContextGetVulkanInfo(ImpellerContext IMPELLER_NONNULL context,
+@@ -741,6 +819,18 @@ ImpellerContextCreateVulkanNew(
+     uint32_t version,
+     const ImpellerContextVulkanSettings* IMPELLER_NONNULL settings);
+ 
++/// Minion extension. Enables Impeller's driver-validated Vulkan pipeline cache
++/// in an existing application-owned directory. NULL uses the default cache.
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerContext IMPELLER_NULLABLE
++ImpellerContextCreateVulkanWithCacheDirectoryNew(
++    uint32_t version,
++    const ImpellerContextVulkanSettings* IMPELLER_NONNULL settings,
++    const char* IMPELLER_NULLABLE cache_directory);
++
++/// Minion extension. Schedules a background write of newly compiled Vulkan pipelines.
++IMPELLER_EXPORT void ImpellerContextPersistVulkanPipelineCache(
++    ImpellerContext IMPELLER_NONNULL context);
++
+ //------------------------------------------------------------------------------
+ /// @brief      Retain a strong reference to the object. The object can be NULL
+ ///             in which case this method is a no-op.
+@@ -782,6 +872,35 @@ bool ImpellerContextGetVulkanInfo(ImpellerContext IMPELLER_NONNULL context,
  // Vulkan Swapchain
  //------------------------------------------------------------------------------
  
@@ -518,6 +1686,15 @@ index 440f83a..ba60003 100644
 +    void* IMPELLER_NONNULL vulkan_surface_khr,
 +    const ImpellerISize* IMPELLER_NONNULL size);
 +
++/// @brief Creates an Android hardware-buffer swapchain for a borrowed
++///        ANativeWindow. Pass the size from the Android surface lifecycle.
++///        Returns NULL when unavailable so the caller can use a KHR swapchain.
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerVulkanSwapchain IMPELLER_NULLABLE
++ImpellerVulkanSwapchainCreateAHBNew(
++    ImpellerContext IMPELLER_NONNULL context,
++    void* IMPELLER_NONNULL android_window,
++    const ImpellerISize* IMPELLER_NONNULL size);
++
 +/// @brief Updates the drawable size in physical pixels before the next acquire.
 +///        A nonpositive size is ignored. Call on the swapchain's rendering
 +///        thread between frames.
@@ -529,7 +1706,150 @@ index 440f83a..ba60003 100644
  //------------------------------------------------------------------------------
  /// @brief      Create a new Vulkan swapchain using a VkSurfaceKHR instance.
  ///             Ownership of the surface is transferred over to Impeller. The
-@@ -2586,6 +2683,110 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle IMPELLER_NONNULL
+@@ -837,6 +956,25 @@ ImpellerVulkanSwapchainAcquireNextSurfaceNew(
+ // Surface
+ //------------------------------------------------------------------------------
+ 
++/// @brief Creates a reusable Vulkan render target in GPU memory.
++///
++/// Draw into the surface with ImpellerSurfaceDrawDisplayList. Its color
++/// attachment is an RGBA8 texture for sampling in a subsequent draw on the
++/// same context. The surface clears to transparent before each draw and does
++/// not present to a window.
++///
++/// @param[out] color_texture A new texture reference on success, or NULL on
++///                           failure. Release it with ImpellerTextureRelease.
++///
++/// @return A new surface reference, or NULL on failure. The caller owns both
++///         references and must retain the context while using the texture.
++///         Create and draw this surface on the context's render thread.
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerSurface IMPELLER_NULLABLE
++ImpellerSurfaceCreateVulkanOffscreenNew(
++    ImpellerContext IMPELLER_NONNULL context,
++    const ImpellerISize* IMPELLER_NONNULL size,
++    ImpellerTexture IMPELLER_NULLABLE* IMPELLER_NONNULL color_texture);
++
+ //------------------------------------------------------------------------------
+ /// @brief      Create a new surface by wrapping an existing framebuffer object.
+ ///             The framebuffer must be complete as determined by
+@@ -917,6 +1055,35 @@ bool ImpellerSurfaceDrawDisplayList(ImpellerSurface IMPELLER_NONNULL surface,
+                                     ImpellerDisplayList IMPELLER_NONNULL
+                                         display_list);
+ 
++/// Submits a draw to a Vulkan offscreen surface, leaving its transient buffer
++/// arena open. Inside an offscreen submit batch the draw may be queued.
++/// Finish the sequence on the same render thread with
++/// ImpellerContextFinishVulkanOffscreenPasses after submitting any active batch.
++IMPELLER_EXPORT
++bool ImpellerSurfaceDrawVulkanOffscreenPass(
++    ImpellerSurface IMPELLER_NONNULL surface,
++    ImpellerDisplayList IMPELLER_NONNULL display_list);
++
++/// Advances the transient buffer arena after the offscreen submissions.
++/// Call once after the last pass, including on the error path.
++IMPELLER_EXPORT
++void ImpellerContextFinishVulkanOffscreenPasses(
++    ImpellerContext IMPELLER_NONNULL context);
++
++/// Begins a group of offscreen draws on the current render thread. False means
++/// draws should proceed normally, including on drivers with a batching
++/// workaround. Groups cannot be nested.
++IMPELLER_EXPORT
++bool ImpellerContextBeginVulkanOffscreenBatch(
++    ImpellerContext IMPELLER_NONNULL context);
++
++/// Submits the recorded draws in order without waiting for GPU completion.
++/// Call after a successful Begin, including on an early exit, before drawing
++/// to a window, reading the results, or advancing the transient arena.
++IMPELLER_EXPORT
++bool ImpellerContextSubmitVulkanOffscreenBatch(
++    ImpellerContext IMPELLER_NONNULL context);
++
+ //------------------------------------------------------------------------------
+ /// @brief      Present the surface to the underlying window system.
+ ///
+@@ -1426,6 +1593,80 @@ IMPELLER_NODISCARD ImpellerFragmentProgram IMPELLER_NULLABLE
+ ImpellerFragmentProgramNew(const ImpellerMapping* IMPELLER_NONNULL data,
+                            void* IMPELLER_NULLABLE data_release_user_data);
+ 
++//------------------------------------------------------------------------------
++/// @brief      Diagnostic from a synchronous fragment compilation.
++///
++/// @param[in]  message    A null-terminated string valid during the callback.
++/// @param[in]  user_data  User data supplied to the compiler.
++typedef void (*ImpellerFragmentDiagnosticCallback)(
++    const char* IMPELLER_NONNULL message,
++    void* IMPELLER_NULLABLE user_data);
++
++//------------------------------------------------------------------------------
++/// @brief      Compile a self-contained Vulkan runtime effect from GLSL.
++///             This CPU operation does not need a context or a render thread.
++///             The source is borrowed only for the duration of the call.
++///             Android SDK builds include the compiler.
++///
++/// @return     A new fragment program reference, or NULL on failure.
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerFragmentProgram IMPELLER_NULLABLE
++ImpellerFragmentProgramCompileVulkanNew(
++    const uint8_t* IMPELLER_NONNULL source,
++    size_t source_length,
++    ImpellerFragmentDiagnosticCallback IMPELLER_NULLABLE on_error,
++    void* IMPELLER_NULLABLE user_data);
++
++/// Minion extension. Reuses previously compiled Vulkan runtime stages in a
++/// bounded cache under an application-owned code cache directory.
++/// Falls back to GLSL compilation when the cache is unavailable.
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerFragmentProgram IMPELLER_NULLABLE
++ImpellerFragmentProgramCompileVulkanCachedNew(
++    const uint8_t* IMPELLER_NONNULL source,
++    size_t source_length,
++    const char* IMPELLER_NULLABLE cache_directory,
++    ImpellerFragmentDiagnosticCallback IMPELLER_NULLABLE on_error,
++    void* IMPELLER_NULLABLE user_data);
++
++//------------------------------------------------------------------------------
++/// @brief      Visit one entry of the packed float buffer or the sampler array.
++///             A zero float count identifies a sampler. Names are borrowed
++///             from the program. Float and sampler callbacks each occur in
++///             the order used to bind that kind of input.
++typedef void (*ImpellerFragmentBindingCallback)(
++    const char* IMPELLER_NONNULL name,
++    size_t float_count,
++    void* IMPELLER_NULLABLE user_data);
++
++//------------------------------------------------------------------------------
++/// @brief      Visit active Vulkan inputs in the order required by
++///             ImpellerColorSourceCreateFragmentProgramNew.
++///
++/// @return     Whether the program includes a Vulkan fragment stage.
++IMPELLER_EXPORT bool ImpellerFragmentProgramVisitVulkanBindings(
++    ImpellerFragmentProgram IMPELLER_NONNULL fragment_program,
++    ImpellerFragmentBindingCallback IMPELLER_NONNULL visit,
++    void* IMPELLER_NULLABLE user_data);
++
++/// Prepare a source-over rectangle pipeline on the Vulkan compile queue.
++/// This call waits on the caller's worker. Pass true for a Minion offscreen
++/// RGBA8 surface or false for a multisampled swapchain target.
++/// Retain the context and program until this call returns and serialize
++/// preparation of the same program with its first use.
++IMPELLER_EXPORT IMPELLER_NODISCARD bool ImpellerFragmentProgramPrepareVulkanRect(
++    ImpellerContext IMPELLER_NONNULL context,
++    ImpellerFragmentProgram IMPELLER_NONNULL fragment_program,
++    bool offscreen);
++
++/// Queue the selected rectangle pipelines before waiting for either. The same
++/// lifetime and threading contract as ImpellerFragmentProgramPrepareVulkanRect
++/// applies.
++IMPELLER_EXPORT IMPELLER_NODISCARD bool
++ImpellerFragmentProgramPrepareVulkanRectVariants(
++    ImpellerContext IMPELLER_NONNULL context,
++    ImpellerFragmentProgram IMPELLER_NONNULL fragment_program,
++    bool window,
++    bool offscreen);
++
+ //------------------------------------------------------------------------------
+ /// @brief      Retain a strong reference to the object. The object can be NULL
+ ///             in which case this method is a no-op.
+@@ -2586,6 +2827,110 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle IMPELLER_NONNULL
                                             paragraph_style,
                                         const char* IMPELLER_NULLABLE ellipsis);
  
@@ -640,7 +1960,7 @@ index 440f83a..ba60003 100644
  //------------------------------------------------------------------------------
  // Paragraph Builder
  //------------------------------------------------------------------------------
-@@ -2684,6 +2885,20 @@ ImpellerParagraphBuilderBuildParagraphNew(
+@@ -2684,6 +3029,20 @@ ImpellerParagraphBuilderBuildParagraphNew(
      ImpellerParagraphBuilder IMPELLER_NONNULL paragraph_builder,
      float width);
  
@@ -661,7 +1981,7 @@ index 440f83a..ba60003 100644
  //------------------------------------------------------------------------------
  // Paragraph
  //------------------------------------------------------------------------------
-@@ -2814,6 +3029,49 @@ void ImpellerParagraphGetWordBoundary(
+@@ -2814,6 +3173,49 @@ void ImpellerParagraphGetWordBoundary(
      size_t code_unit_index,
      ImpellerRange* IMPELLER_NONNULL out_range);
  
@@ -1116,3 +2436,152 @@ index 6a4e559..3e3d592 100644
  };
  
  }  // namespace impeller::interop
+diff --git a/engine/src/flutter/impeller/toolkit/interop/surface.cc b/engine/src/flutter/impeller/toolkit/interop/surface.cc
+index 81730a7..9893c01 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/surface.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/surface.cc
+@@ -8,11 +8,57 @@
+ #include "impeller/display_list/aiks_context.h"
+ #include "impeller/display_list/dl_dispatcher.h"
+ #include "impeller/toolkit/interop/formats.h"
++#include "impeller/toolkit/interop/texture.h"
++
++#if IMPELLER_ENABLE_VULKAN
++#include "impeller/renderer/backend/vulkan/capabilities_vk.h"
++#endif
+ 
+ namespace impeller::interop {
+ 
+-Surface::Surface(Context& context, std::shared_ptr<impeller::Surface> surface)
+-    : context_(Ref(&context)), surface_(std::move(surface)) {
++ScopedObject<Surface> Surface::MakeVulkanOffscreen(
++    Context& context,
++    ISize size,
++    ImpellerTexture& color_texture) {
++  color_texture = nullptr;
++  if (!context.IsValid() || !context.IsVulkan() || size.IsEmpty()) {
++    return nullptr;
++  }
++
++  auto& gpu = *context.GetContext();
++  auto allocator = gpu.GetResourceAllocator();
++  const auto maximum = allocator->GetMaxTextureSizeSupported();
++  if (size.width > maximum.width || size.height > maximum.height) {
++    return nullptr;
++  }
++
++  auto target = RenderTargetAllocator(std::move(allocator)).CreateOffscreen(
++      gpu, size, 1, "Interop Vulkan Offscreen",
++      RenderTarget::kDefaultColorAttachmentConfig,
++      RenderTarget::kDefaultStencilAttachmentConfig, nullptr, nullptr,
++      PixelFormat::kR8G8B8A8UNormInt);
++  if (!target.IsValid()) {
++    return nullptr;
++  }
++
++  auto texture = Create<Texture>(gpu.GetBackendType(),
++                                 target.GetRenderTargetTexture());
++  auto surface = Adopt(new Surface(
++      context, std::make_shared<impeller::Surface>(target), true));
++  if (!texture->IsValid() || !surface->IsValid()) {
++    return nullptr;
++  }
++
++  color_texture = texture.Leak();
++  return surface;
++}
++
++Surface::Surface(Context& context,
++                 std::shared_ptr<impeller::Surface> surface,
++                 bool offscreen)
++    : context_(Ref(&context)),
++      surface_(std::move(surface)),
++      offscreen_(offscreen) {
+   is_valid_ =
+       context_ && context_->IsValid() && surface_ && surface_->IsValid();
+ }
+@@ -24,18 +70,44 @@ bool Surface::IsValid() const {
+ }
+ 
+ bool Surface::DrawDisplayList(const DisplayList& dl) const {
++  return DrawDisplayList(dl, /*reset_host_buffer=*/true);
++}
++
++bool Surface::DrawVulkanOffscreenPass(const DisplayList& dl) const {
++  return offscreen_ && DrawDisplayList(dl, /*reset_host_buffer=*/false);
++}
++
++bool Surface::DrawDisplayList(const DisplayList& dl,
++                              bool reset_host_buffer) const {
+   if (!IsValid() || !dl.IsValid()) {
+     return false;
+   }
+ 
+   auto display_list = dl.GetDisplayList();
+   auto& content_context = context_->GetAiksContext().GetContentContext();
++#if IMPELLER_ENABLE_VULKAN
++  if (!reset_host_buffer) {
++    const auto& capabilities = static_cast<const CapabilitiesVK&>(
++        *context_->GetContext()->GetCapabilities());
++    const size_t alignment =
++        capabilities.GetPhysicalDeviceProperties().limits.nonCoherentAtomSize;
++    auto& data = content_context.GetTransientsDataBuffer();
++    auto& indexes = content_context.GetTransientsIndexesBuffer();
++    // A flush on non-coherent memory covers a whole atom. Start this
++    // submission on a new atom so the preceding pass can keep reading.
++    if (!data.Emplace(nullptr, 0, alignment) ||
++        (&indexes != &data && !indexes.Emplace(nullptr, 0, alignment))) {
++      return false;
++    }
++  }
++#endif
+   auto render_target = surface_->GetRenderTarget();
+ 
+   const auto cull_rect = Rect::MakeSize(surface_->GetSize());
+ 
+   auto result = RenderToTarget(content_context, render_target, display_list,
+-                               cull_rect, /*reset_host_buffer=*/true);
++                               cull_rect, reset_host_buffer,
++                               /*is_onscreen=*/!offscreen_);
+   context_->GetContext()->ResetThreadLocalState();
+   return result;
+ }
+diff --git a/engine/src/flutter/impeller/toolkit/interop/surface.h b/engine/src/flutter/impeller/toolkit/interop/surface.h
+index eb34677..595af4c 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/surface.h
++++ b/engine/src/flutter/impeller/toolkit/interop/surface.h
+@@ -18,6 +18,11 @@ namespace impeller::interop {
+ class Surface
+     : public Object<Surface, IMPELLER_INTERNAL_HANDLE_NAME(ImpellerSurface)> {
+  public:
++  static ScopedObject<Surface> MakeVulkanOffscreen(
++      Context& context,
++      ISize size,
++      ImpellerTexture& color_texture);
++
+   ~Surface() override;
+ 
+   Surface(const Surface&) = delete;
+@@ -27,16 +32,21 @@ class Surface
+   bool IsValid() const;
+ 
+   bool DrawDisplayList(const DisplayList& dl) const;
++  bool DrawVulkanOffscreenPass(const DisplayList& dl) const;
+ 
+   bool Present() const;
+ 
+  protected:
+   explicit Surface(Context& context,
+-                   std::shared_ptr<impeller::Surface> surface);
++                   std::shared_ptr<impeller::Surface> surface,
++                   bool offscreen = false);
+ 
+  private:
++  bool DrawDisplayList(const DisplayList& dl, bool reset_host_buffer) const;
++
+   ScopedObject<Context> context_;
+   std::shared_ptr<impeller::Surface> surface_;
++  bool offscreen_ = false;
+   bool is_valid_ = false;
+ };
+ 

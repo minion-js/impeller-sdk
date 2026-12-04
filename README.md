@@ -13,7 +13,7 @@ and enables packaging the static SDK for iOS.
 
 ## What the patch adds
 
-`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `2`). Guard every use so the
+`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `8`). Guard every use so the
 same code still compiles against the stock SDK:
 
 ```c
@@ -58,6 +58,80 @@ Extension level 2 exposes `ImpellerVulkanSwapchainCreateWithSizeNew` and
 the surface lifecycle at creation and update it on the render thread before acquiring
 another drawable after a resize. A call with positive dimensions takes ownership of
 the surface at creation, including when Vulkan swapchain creation fails.
+
+Extension level 3 adds `ImpellerSurfaceCreateVulkanOffscreenNew`. It returns a reusable
+Vulkan surface and a separately retained RGBA8 texture. Draw the backdrop or effect pass
+into the surface, then sample its texture on the same context and render thread. Each
+draw clears to transparent and uses an offscreen submission. The surface has depth
+and stencil for Impeller clips and does not require an Android window or CPU readback.
+
+Android extension level 3 also exposes Impeller's runtime stage compiler through
+`ImpellerFragmentProgramCompileVulkanNew`. The synchronous call takes self-contained
+GLSL and can run on a worker thread without a graphics context. Use
+`ImpellerFragmentProgramVisitVulkanBindings` to discover the packed uniforms and
+sampler order before recording the effect into a display list.
+Vulkan IPLR output from this compiler records the sampler bindings from SPIR-V
+so a dual-sampler effect can keep declaration order at the API boundary.
+Stages without binding metadata use the existing sequential binding fallback.
+
+Extension level 4 adds `ImpellerFragmentProgramCompileVulkanCachedNew`. It uses
+the app's code cache to retain the exact compiled stage and its reflection across
+launches. Cache reads and writes run on the caller's compiler worker. The cache
+keeps up to 128 stage entries of at most 512 KiB each. A missing, incompatible
+or damaged entry falls back to compilation.
+
+Extension level 3 exposes `kImpellerPixelFormatRGBA32Float` for sampled textures
+uploaded through `ImpellerTextureCreateWithContentsNew`. Minion uses it for
+full-precision image LUT atlases.
+
+With extension level 3, `ImpellerContextCreateVulkanWithCacheDirectoryNew` accepts an
+existing application-owned directory for the Vulkan pipeline cache. Impeller checks
+cache compatibility with the current driver. The interop swapchain schedules writes
+on Impeller workers periodically and when the swapchain is released.
+Extension level 4 also lets an idle embedder schedule that write through
+`ImpellerContextPersistVulkanPipelineCache`.
+
+Extension level 5 exposes `ImpellerFragmentProgramPrepareVulkanRect`. It registers
+the fragment and sends the source-over rectangle pipeline to Impeller's Vulkan
+compile queue. Call it on a worker, retain the context and program, and serialize
+a program's first preparation with its first draw. It takes the target used by
+the draw, either the multisampled window or the single-sample RGBA8 scratch
+surface. Impeller still resolves the pipeline descriptor for the actual pass.
+Extension level 6 exposes `ImpellerFragmentProgramPrepareVulkanRectVariants`.
+It can enqueue both targets after registering the stage once. A backdrop shader
+can draw to the window and be replayed into the scratch surface of a later
+backdrop in the same display list.
+
+Extension level 7 lets a renderer use one transient buffer arena for a
+sequence of Vulkan offscreen passes. Submit each pass with
+`ImpellerSurfaceDrawVulkanOffscreenPass`, then call
+`ImpellerContextFinishVulkanOffscreenPasses` on the same render thread,
+including when the sequence exits early. Each pass still submits in order.
+New passes start on a non-coherent memory atom boundary, and the final reset
+records the submission that last used the arena.
+
+Extension level 8 can group a backdrop's capture and blur passes between
+`ImpellerContextBeginVulkanOffscreenBatch` and
+`ImpellerContextSubmitVulkanOffscreenBatch`. It uses Impeller's ordered
+command buffer queue and fence tracking. A direct queue submission on the
+recording thread drains the preceding work first. Drivers with Impeller's
+batching workaround continue to submit each pass. Submit an open group before
+drawing to the window or advancing the transient arena.
+
+Vulkan swapchain drawables use Impeller's per-window surface context. The final
+onscreen command buffer is submitted with the swapchain's acquire semaphore and the
+transition to the presentation layout. Offscreen draws continue to use the device context.
+
+`ImpellerVulkanSwapchainCreateAHBNew` can present Android hardware buffers through
+SurfaceControl. It accepts a borrowed native window and the size from Android's
+surface lifecycle. Callers can use the KHR factory if the device cannot create
+the hardware-buffer swapchain. On Android 12 and later, the first native-owned
+buffer transaction enables SurfaceControl back pressure, so a newer transaction
+waits for the pending buffer instead of replacing it.
+
+Unexpected KHR presentation errors propagate to the embedder through the existing
+`ImpellerSurfacePresent` result. Out-of-date and suboptimal surfaces keep Impeller's
+existing acquire-time recovery path.
 
 ## Release assets
 
