@@ -181,12 +181,13 @@ package_sdk() {
     cp "$ENGINE/flutter/LICENSE" "$extra/LICENSE"
     cp "$ENGINE/flutter/sky/packages/sky_engine/LICENSE" "$extra/THIRD_PARTY_LICENSES"
     cp "$PATCH" "$extra/interop.patch"
+    cp "$BACKDROP_PATCH" "$extra/backdrop-capture.patch"
     # Flutter's CI adds LICENSE.sdk.md to the published SDK zips; this is the same pointer.
     cat > "$extra/LICENSE.sdk.md" <<EOF
 # Minion Impeller SDK
 
 This bundle is the Impeller interop SDK from the Flutter engine, built by
-[minion-js/impeller-sdk](https://github.com/minion-js/impeller-sdk) with \`interop.patch\` applied.
+[minion-js/impeller-sdk](https://github.com/minion-js/impeller-sdk) with the bundled patches applied.
 
 The source code is hosted at [flutter/flutter/engine/src/flutter/impeller/toolkit/interop](https://github.com/flutter/flutter/tree/$REVISION/engine/src/flutter/impeller/toolkit/interop).
 The Flutter engine license is in \`LICENSE\` (BSD 3-Clause). The licenses of the bundled third-party
@@ -196,14 +197,15 @@ EOF
 # Minion Impeller SDK
 
 Impeller interop SDK built from flutter/flutter@$REVISION for $target
-with the Minion interop extensions applied (\`interop.patch\`).
+with the Minion interop and backdrop capture patches applied.
 
 Release: $REVISION-minion.$MINION_RELEASE
 
 The patched header defines \`IMPELLER_MINION_EXTENSIONS\`. The libraries and headers are
 Flutter engine code under the BSD-3-Clause license in \`LICENSE\`.
 EOF
-    (cd "$extra" && zip -q "$archive" LICENSE LICENSE.sdk.md THIRD_PARTY_LICENSES interop.patch MINION.md)
+    (cd "$extra" && zip -q "$archive" LICENSE LICENSE.sdk.md THIRD_PARTY_LICENSES \
+        interop.patch backdrop-capture.patch MINION.md)
     rm -rf "$extra"
 
     log "Packaged $archive"
