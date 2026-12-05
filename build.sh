@@ -24,6 +24,7 @@ WORK=${IMPELLER_SDK_WORK:-$HOME/impeller-sdk-work}
 OUT=${IMPELLER_SDK_OUT:-$ROOT/out}
 JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
 PATCH=$ROOT/patches/interop.patch
+BACKDROP_PATCH=$ROOT/patches/backdrop-capture.patch
 FLUTTER=$WORK/flutter
 ENGINE=$FLUTTER/engine/src
 
@@ -106,7 +107,8 @@ apply_patch() {
     cd "$FLUTTER"
     git reset -q --hard "$REVISION"
     git apply --whitespace=nowarn "$PATCH"
-    log "Applied $(basename "$PATCH")"
+    git apply --whitespace=nowarn "$BACKDROP_PATCH"
+    log "Applied the interop and backdrop capture patches"
 }
 
 build_target() {

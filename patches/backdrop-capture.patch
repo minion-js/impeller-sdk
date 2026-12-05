@@ -1,0 +1,243 @@
+diff --git a/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.cc b/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.cc
+index d2c52f10ce4..ba823b41ecc 100644
+--- a/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.cc
++++ b/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.cc
+@@ -42,6 +42,9 @@ DlIRect* DlRuntimeEffectImageFilter::get_input_device_bounds(
+ bool DlRuntimeEffectImageFilter::equals_(const DlImageFilter& other) const {
+   FML_DCHECK(other.type() == DlImageFilterType::kRuntimeEffect);
+   auto that = static_cast<const DlRuntimeEffectImageFilter*>(&other);
++  if (backdrop_capture_ || that->backdrop_capture_) {
++    return backdrop_capture_ == that->backdrop_capture_;
++  }
+   if (runtime_effect_ != that->runtime_effect_ ||
+       samplers_.size() != that->samplers().size() ||
+       uniform_data_->size() != that->uniform_data()->size() ||
+diff --git a/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h b/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h
+index ec72e58430b..ef31e8805c9 100644
+--- a/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h
++++ b/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h
+@@ -5,15 +5,30 @@
+ #ifndef FLUTTER_DISPLAY_LIST_EFFECTS_IMAGE_FILTERS_DL_RUNTIME_EFFECT_IMAGE_FILTER_H_
+ #define FLUTTER_DISPLAY_LIST_EFFECTS_IMAGE_FILTERS_DL_RUNTIME_EFFECT_IMAGE_FILTER_H_
+ 
++#include <functional>
++
+ #include "display_list/effects/dl_image_filter.h"
+ 
+ #include "flutter/display_list/effects/dl_color_source.h"
+ #include "flutter/display_list/effects/dl_runtime_effect.h"
+ 
++namespace impeller {
++class Texture;
++}
++
+ namespace flutter {
+ 
+ class DlRuntimeEffectImageFilter final : public DlImageFilter {
+  public:
++  // Impeller interop uses this marker only as a SaveLayer backdrop. It records
++  // GPU work at the boundary and does not create a filtered color layer.
++  using BackdropCapture = std::function<bool(
++      const std::shared_ptr<impeller::Texture>&, DlPoint)>;
++
++  explicit DlRuntimeEffectImageFilter(
++      std::shared_ptr<const BackdropCapture> backdrop_capture)
++      : backdrop_capture_(std::move(backdrop_capture)) {}
++
+   explicit DlRuntimeEffectImageFilter(
+       sk_sp<DlRuntimeEffect> runtime_effect,
+       std::vector<std::shared_ptr<DlColorSource>> samplers,
+@@ -25,6 +40,9 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
+         input_sampling_(input_sampling) {}
+ 
+   std::shared_ptr<DlImageFilter> shared() const override {
++    if (backdrop_capture_) {
++      return std::make_shared<DlRuntimeEffectImageFilter>(backdrop_capture_);
++    }
+     return std::make_shared<DlRuntimeEffectImageFilter>(
+         this->runtime_effect_, this->samplers_, this->uniform_data_,
+         this->input_sampling_);
+@@ -72,6 +90,10 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
+ 
+   DlImageSampling input_sampling() const { return input_sampling_; }
+ 
++  const BackdropCapture* backdrop_capture() const {
++    return backdrop_capture_.get();
++  }
++
+  protected:
+   bool equals_(const DlImageFilter& other) const override;
+ 
+@@ -79,7 +101,8 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
+   sk_sp<DlRuntimeEffect> runtime_effect_;
+   std::vector<std::shared_ptr<DlColorSource>> samplers_;
+   std::shared_ptr<std::vector<uint8_t>> uniform_data_;
+-  DlImageSampling input_sampling_;
++  DlImageSampling input_sampling_ = DlImageSampling::kNearestNeighbor;
++  std::shared_ptr<const BackdropCapture> backdrop_capture_;
+ };
+ 
+ }  // namespace flutter
+diff --git a/engine/src/flutter/impeller/display_list/canvas.cc b/engine/src/flutter/impeller/display_list/canvas.cc
+index 9b24631bb63..69b31b61c2d 100644
+--- a/engine/src/flutter/impeller/display_list/canvas.cc
++++ b/engine/src/flutter/impeller/display_list/canvas.cc
+@@ -15,6 +15,7 @@
+ #include "display_list/effects/dl_color_filter.h"
+ #include "display_list/effects/dl_color_source.h"
+ #include "display_list/effects/dl_image_filter.h"
++#include "display_list/effects/image_filters/dl_runtime_effect_image_filter.h"
+ #include "display_list/image/dl_image.h"
+ #include "flutter/fml/logging.h"
+ #include "flutter/fml/trace_event.h"
+@@ -1871,6 +1872,30 @@ void Canvas::SaveLayer(const Paint& paint,
+ 
+   auto subpass_coverage = maybe_subpass_coverage.value();
+ 
++  if (backdrop_filter) {
++    const auto* effect = backdrop_filter->asRuntimeEffectFilter();
++    if (effect && effect->backdrop_capture()) {
++      const Point origin = GetGlobalPassPosition();
++      const bool last_root_backdrop = backdrop_count_ == 1 &&
++                                      render_passes_.size() == 1u;
++      backdrop_count_--;
++      auto texture = FlipBackdrop(
++          origin, /*should_remove_texture=*/false,
++          /*should_use_onscreen=*/last_root_backdrop &&
++              renderer_.GetDeviceCapabilities().SupportsFramebufferFetch());
++      // The interop callback records on the device context. The window pass's
++      // writes must be submitted first, without a GPU or CPU completion wait.
++      if (!texture || !renderer_.GetContext()->FlushCommandBuffers()) {
++        texture.reset();
++      }
++      if (!(*effect->backdrop_capture())(texture, origin)) {
++        return SkipUntilMatchingRestore(total_content_depth);
++      }
++      Save(total_content_depth);
++      return;
++    }
++  }
++
+   // When an image filter is present, clamp to avoid flicking due to nearest
+   // sampled image. For other cases, round out to ensure than any geometry is
+   // not cut off.
+diff --git a/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc b/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
+index 5a24b567103..c9dd52f8407 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
+@@ -30,6 +30,14 @@ void DisplayListBuilder::Restore() {
+   builder_.Restore();
+ }
+ 
++void DisplayListBuilder::SaveBackdrop(
++    const Rect& bounds,
++    flutter::DlRuntimeEffectImageFilter::BackdropCapture capture) {
++  using Filter = flutter::DlRuntimeEffectImageFilter;
++  Filter filter(std::make_shared<const Filter::BackdropCapture>(std::move(capture)));
++  builder_.SaveLayer(bounds, nullptr, &filter);
++}
++
+ void DisplayListBuilder::Scale(Size scale) {
+   builder_.Scale(scale.width, scale.height);
+ }
+diff --git a/engine/src/flutter/impeller/toolkit/interop/dl_builder.h b/engine/src/flutter/impeller/toolkit/interop/dl_builder.h
+index a4117238383..1b94b64c345 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/dl_builder.h
++++ b/engine/src/flutter/impeller/toolkit/interop/dl_builder.h
+@@ -7,6 +7,7 @@
+ 
+ #include "flutter/display_list/dl_builder.h"
+ #include "flutter/display_list/dl_canvas.h"
++#include "flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h"
+ #include "impeller/geometry/scalar.h"
+ #include "impeller/geometry/size.h"
+ #include "impeller/toolkit/interop/dl.h"
+@@ -39,6 +40,10 @@ class DisplayListBuilder final
+                  const Paint* paint,
+                  const ImageFilter* backdrop);
+ 
++  void SaveBackdrop(
++      const Rect& bounds,
++      flutter::DlRuntimeEffectImageFilter::BackdropCapture capture);
++
+   void Restore();
+ 
+   void Scale(Size scale);
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+index 2a9bd727d8d..1f40c07e74f 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+@@ -856,6 +856,31 @@ void ImpellerDisplayListBuilderDrawDisplayList(
+   GetPeer(builder)->DrawDisplayList(*GetPeer(display_list), opacity);
+ }
+ 
++IMPELLER_EXTERN_C
++void ImpellerDisplayListBuilderSaveBackdrop(
++    ImpellerDisplayListBuilder builder,
++    const ImpellerRect* bounds,
++    ImpellerBackdropTextureCallback capture,
++    void* user_data,
++    void (*release)(void*)) {
++  GetPeer(builder)->SaveBackdrop(
++      ToImpellerType(*bounds),
++      [capture, data = std::shared_ptr<void>(user_data, release)](
++          const std::shared_ptr<impeller::Texture>& texture,
++          impeller::Point position) {
++        const ImpellerPoint origin = {position.x, position.y};
++        if (!texture) {
++          const ImpellerISize empty = {0, 0};
++          return capture(data.get(), nullptr, &origin, &empty);
++        }
++        const auto size = texture->GetSize();
++        const ImpellerISize extent = {size.width, size.height};
++        auto image =
++            Create<Texture>(impeller::Context::BackendType::kVulkan, texture);
++        return capture(data.get(), image.GetC(), &origin, &extent);
++      });
++}
++
+ IMPELLER_EXTERN_C
+ ImpellerSurface ImpellerSurfaceCreateVulkanOffscreenNew(
+     ImpellerContext context,
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+index 57dbc468db9..02f09ff3b1f 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+@@ -91,7 +91,7 @@ IMPELLER_EXTERN_C_BEGIN
+ /// can still compile against the stock SDK. The value grows when the
+ /// extensions change.
+ ///
+-#define IMPELLER_MINION_EXTENSIONS 8
++#define IMPELLER_MINION_EXTENSIONS 9
+ 
+ //------------------------------------------------------------------------------
+ /// The current Impeller API version.
+@@ -2488,6 +2488,28 @@ void ImpellerDisplayListBuilderDrawDisplayList(
+     ImpellerDisplayList IMPELLER_NONNULL display_list,
+     float opacity);
+ 
++/// A borrowed Vulkan texture and its origin in device pixels. The callback
++/// runs synchronously during playback. It may sample on the same device via
++/// a separate interop context. It must submit its work before returning.
++/// A NULL texture signals a failed capture. Returning false skips the scope.
++typedef bool (*ImpellerBackdropTextureCallback)(
++    void* IMPELLER_NONNULL user_data,
++    ImpellerTexture IMPELLER_NULLABLE texture,
++    const ImpellerPoint* IMPELLER_NONNULL origin,
++    const ImpellerISize* IMPELLER_NONNULL size);
++
++/// Saves a scope with a callback that samples the previously drawn GPU color.
++/// Record its consumer draws next, then call ImpellerDisplayListBuilderRestore.
++/// The display list owns user_data and calls release after its last reference.
++/// Use on Vulkan window display lists only.
++IMPELLER_EXPORT
++void ImpellerDisplayListBuilderSaveBackdrop(
++    ImpellerDisplayListBuilder IMPELLER_NONNULL builder,
++    const ImpellerRect* IMPELLER_NONNULL bounds,
++    ImpellerBackdropTextureCallback IMPELLER_NONNULL capture,
++    void* IMPELLER_NONNULL user_data,
++    void (*IMPELLER_NONNULL release)(void* IMPELLER_NONNULL user_data));
++
+ //------------------------------------------------------------------------------
+ /// @brief      Draw a paragraph at the specified point.
+ ///
