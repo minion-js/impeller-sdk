@@ -84,7 +84,7 @@ index ec72e58430b..1bde1b5c6aa 100644
  
  }  // namespace flutter
 diff --git a/engine/src/flutter/impeller/display_list/canvas.cc b/engine/src/flutter/impeller/display_list/canvas.cc
-index 9b24631bb63..de1e4d47aae 100644
+index 9b24631bb63..eb6f3ca0585 100644
 --- a/engine/src/flutter/impeller/display_list/canvas.cc
 +++ b/engine/src/flutter/impeller/display_list/canvas.cc
 @@ -4,6 +4,7 @@
@@ -103,7 +103,7 @@ index 9b24631bb63..de1e4d47aae 100644
  #include "display_list/image/dl_image.h"
  #include "flutter/fml/logging.h"
  #include "flutter/fml/trace_event.h"
-@@ -1871,6 +1873,47 @@ void Canvas::SaveLayer(const Paint& paint,
+@@ -1871,6 +1873,51 @@ void Canvas::SaveLayer(const Paint& paint,
  
    auto subpass_coverage = maybe_subpass_coverage.value();
  
@@ -115,8 +115,10 @@ index 9b24631bb63..de1e4d47aae 100644
 +                                      render_passes_.size() == 1u;
 +      backdrop_count_--;
 +      const auto& capture = *effect->backdrop_capture();
-+      const bool can_share =
-+          capture.sample_bounds && render_passes_.size() == 1u;
++      const bool can_share = capture.sample_bounds &&
++                             capture.sample_bounds->IsFinite() &&
++                             !capture.sample_bounds->IsEmpty() &&
++                             render_passes_.size() == 1u;
 +      bool reused = false;
 +      if (can_share && shared_backdrop_) {
 +        // Include the neighbors touched by the crop's bilinear sampling.
@@ -136,7 +138,9 @@ index 9b24631bb63..de1e4d47aae 100644
 +      if (!reused && texture && !renderer_.GetContext()->FlushCommandBuffers()) {
 +        texture.reset();
 +      }
-+      if (can_share && !reused) {
++      if (backdrop_count_ == 0u) {
++        shared_backdrop_.reset();
++      } else if (can_share && !reused) {
 +        shared_backdrop_ = texture;
 +        backdrop_write_count_ = 0u;
 +      }
@@ -151,7 +155,15 @@ index 9b24631bb63..de1e4d47aae 100644
    // When an image filter is present, clamp to avoid flicking due to nearest
    // sampled image. For other cases, round out to ensure than any geometry is
    // not cut off.
-@@ -2134,6 +2177,7 @@ bool Canvas::Restore() {
+@@ -2006,6 +2053,7 @@ void Canvas::SaveLayer(const Paint& paint,
+         backdrop_entity.SetClipDepth(++current_depth_);
+         backdrop_entity.SetBlendMode(paint.blend_mode);
+ 
++        RecordBackdropWrite(backdrop_entity);
+         backdrop_entity.Render(renderer_, GetCurrentRenderPass());
+         Save(total_content_depth);
+         return;
+@@ -2134,6 +2182,7 @@ bool Canvas::Restore() {
      element_entity.SetTransform(
          Matrix::MakeTranslation(Vector3(subpass_texture_position)));
  
@@ -159,7 +171,7 @@ index 9b24631bb63..de1e4d47aae 100644
      if (element_entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
        if (renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
          ApplyFramebufferBlend(element_entity);
-@@ -2433,6 +2477,7 @@ void Canvas::AddRenderEntityToCurrentPass(Entity& entity, bool reuse_depth) {
+@@ -2433,6 +2482,7 @@ void Canvas::AddRenderEntityToCurrentPass(Entity& entity, bool reuse_depth) {
        Matrix::MakeTranslation(Vector3(-GetGlobalPassPosition())) *
        entity.GetTransform());
    entity.SetInheritedOpacity(transform_stack_.back().distributed_opacity);
@@ -167,7 +179,7 @@ index 9b24631bb63..de1e4d47aae 100644
    if (entity.GetBlendMode() == BlendMode::kSrcOver &&
        entity.GetContents()->IsOpaque(entity.GetTransform())) {
      entity.SetBlendMode(BlendMode::kSrc);
-@@ -2533,10 +2578,29 @@ void Canvas::SetBackdropData(
+@@ -2533,10 +2583,28 @@ void Canvas::SetBackdropData(
    backdrop_count_ = backdrop_count;
  }
  
@@ -176,16 +188,15 @@ index 9b24631bb63..de1e4d47aae 100644
 +    return;
 +  }
 +  const auto coverage = entity.GetCoverage();
-+  if (!coverage || backdrop_write_count_ == backdrop_writes_.size()) {
++  if (!coverage || !coverage->IsFinite() ||
++      backdrop_write_count_ == backdrop_writes_.size()) {
 +    shared_backdrop_.reset();
 +    return;
 +  }
-+  // Geometry coverage may exclude an antialias fringe. Depth and stencil
-+  // updates alone don't change the color; clips can only shrink the write.
-+  const auto write = Rect::Intersection(
-+      coverage->Expand(1.0f), clip_coverage_stack_.CurrentClipCoverage());
-+  if (write && !write->IsEmpty()) {
-+    backdrop_writes_[backdrop_write_count_++] = *write;
++  // Include the antialias fringe. Use the unclipped bounds: a composited
++  // save layer may paint outside its content clip.
++  if (!coverage->IsEmpty()) {
++    backdrop_writes_[backdrop_write_count_++] = coverage->Expand(1.0f);
 +  }
 +}
 +
@@ -197,7 +208,7 @@ index 9b24631bb63..de1e4d47aae 100644
    LazyRenderingConfig rendering_config = std::move(render_passes_.back());
    render_passes_.pop_back();
  
-@@ -2744,6 +2808,7 @@ void Canvas::EndReplay() {
+@@ -2744,6 +2812,7 @@ void Canvas::EndReplay() {
    render_passes_.back().GetInlinePassContext()->EndPass(
        /*is_onscreen=*/!requires_readback_ && is_onscreen_);
    backdrop_data_.clear();
