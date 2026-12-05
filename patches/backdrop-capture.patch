@@ -13,14 +13,15 @@ index d2c52f10ce4..ba823b41ecc 100644
        samplers_.size() != that->samplers().size() ||
        uniform_data_->size() != that->uniform_data()->size() ||
 diff --git a/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h b/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h
-index ec72e58430b..ef31e8805c9 100644
+index ec72e58430b..1bde1b5c6aa 100644
 --- a/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h
 +++ b/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h
-@@ -5,15 +5,30 @@
+@@ -5,15 +5,35 @@
  #ifndef FLUTTER_DISPLAY_LIST_EFFECTS_IMAGE_FILTERS_DL_RUNTIME_EFFECT_IMAGE_FILTER_H_
  #define FLUTTER_DISPLAY_LIST_EFFECTS_IMAGE_FILTERS_DL_RUNTIME_EFFECT_IMAGE_FILTER_H_
  
 +#include <functional>
++#include <optional>
 +
  #include "display_list/effects/dl_image_filter.h"
  
@@ -37,8 +38,12 @@ index ec72e58430b..ef31e8805c9 100644
   public:
 +  // Impeller interop uses this marker only as a SaveLayer backdrop. It records
 +  // GPU work at the boundary and does not create a filtered color layer.
-+  using BackdropCapture = std::function<bool(
-+      const std::shared_ptr<impeller::Texture>&, DlPoint)>;
++  struct BackdropCapture {
++    // Bounds in device pixels, including the filter's sampling padding.
++    std::optional<DlRect> sample_bounds;
++    std::function<bool(const std::shared_ptr<impeller::Texture>&, DlPoint, bool)>
++        record;
++  };
 +
 +  explicit DlRuntimeEffectImageFilter(
 +      std::shared_ptr<const BackdropCapture> backdrop_capture)
@@ -47,7 +52,7 @@ index ec72e58430b..ef31e8805c9 100644
    explicit DlRuntimeEffectImageFilter(
        sk_sp<DlRuntimeEffect> runtime_effect,
        std::vector<std::shared_ptr<DlColorSource>> samplers,
-@@ -25,6 +40,9 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
+@@ -25,6 +45,9 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
          input_sampling_(input_sampling) {}
  
    std::shared_ptr<DlImageFilter> shared() const override {
@@ -57,7 +62,7 @@ index ec72e58430b..ef31e8805c9 100644
      return std::make_shared<DlRuntimeEffectImageFilter>(
          this->runtime_effect_, this->samplers_, this->uniform_data_,
          this->input_sampling_);
-@@ -72,6 +90,10 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
+@@ -72,6 +95,10 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
  
    DlImageSampling input_sampling() const { return input_sampling_; }
  
@@ -68,7 +73,7 @@ index ec72e58430b..ef31e8805c9 100644
   protected:
    bool equals_(const DlImageFilter& other) const override;
  
-@@ -79,7 +101,8 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
+@@ -79,7 +106,8 @@ class DlRuntimeEffectImageFilter final : public DlImageFilter {
    sk_sp<DlRuntimeEffect> runtime_effect_;
    std::vector<std::shared_ptr<DlColorSource>> samplers_;
    std::shared_ptr<std::vector<uint8_t>> uniform_data_;
@@ -79,10 +84,18 @@ index ec72e58430b..ef31e8805c9 100644
  
  }  // namespace flutter
 diff --git a/engine/src/flutter/impeller/display_list/canvas.cc b/engine/src/flutter/impeller/display_list/canvas.cc
-index 9b24631bb63..69b31b61c2d 100644
+index 9b24631bb63..de1e4d47aae 100644
 --- a/engine/src/flutter/impeller/display_list/canvas.cc
 +++ b/engine/src/flutter/impeller/display_list/canvas.cc
-@@ -15,6 +15,7 @@
+@@ -4,6 +4,7 @@
+ 
+ #include "impeller/display_list/canvas.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <unordered_map>
+@@ -15,6 +16,7 @@
  #include "display_list/effects/dl_color_filter.h"
  #include "display_list/effects/dl_color_source.h"
  #include "display_list/effects/dl_image_filter.h"
@@ -90,7 +103,7 @@ index 9b24631bb63..69b31b61c2d 100644
  #include "display_list/image/dl_image.h"
  #include "flutter/fml/logging.h"
  #include "flutter/fml/trace_event.h"
-@@ -1871,6 +1872,30 @@ void Canvas::SaveLayer(const Paint& paint,
+@@ -1871,6 +1873,47 @@ void Canvas::SaveLayer(const Paint& paint,
  
    auto subpass_coverage = maybe_subpass_coverage.value();
  
@@ -101,16 +114,33 @@ index 9b24631bb63..69b31b61c2d 100644
 +      const bool last_root_backdrop = backdrop_count_ == 1 &&
 +                                      render_passes_.size() == 1u;
 +      backdrop_count_--;
-+      auto texture = FlipBackdrop(
++      const auto& capture = *effect->backdrop_capture();
++      const bool can_share =
++          capture.sample_bounds && render_passes_.size() == 1u;
++      bool reused = false;
++      if (can_share && shared_backdrop_) {
++        // Include the neighbors touched by the crop's bilinear sampling.
++        const auto sample = capture.sample_bounds->Expand(1.0f);
++        const auto end = backdrop_writes_.begin() + backdrop_write_count_;
++        reused = std::none_of(backdrop_writes_.begin(), end,
++                              [&sample](const Rect& write) {
++                                return write.IntersectsWithRect(sample);
++                              });
++      }
++      auto texture = reused ? shared_backdrop_ : FlipBackdrop(
 +          origin, /*should_remove_texture=*/false,
 +          /*should_use_onscreen=*/last_root_backdrop &&
 +              renderer_.GetDeviceCapabilities().SupportsFramebufferFetch());
-+      // The interop callback records on the device context. The window pass's
-+      // writes must be submitted first, without a GPU or CPU completion wait.
-+      if (!texture || !renderer_.GetContext()->FlushCommandBuffers()) {
++      // The device and window contexts enqueue on the same Vulkan context.
++      // Flush preserves ordering for callers outside a window batch.
++      if (!reused && texture && !renderer_.GetContext()->FlushCommandBuffers()) {
 +        texture.reset();
 +      }
-+      if (!(*effect->backdrop_capture())(texture, origin)) {
++      if (can_share && !reused) {
++        shared_backdrop_ = texture;
++        backdrop_write_count_ = 0u;
++      }
++      if (!capture.record(texture, origin, reused)) {
 +        return SkipUntilMatchingRestore(total_content_depth);
 +      }
 +      Save(total_content_depth);
@@ -121,11 +151,337 @@ index 9b24631bb63..69b31b61c2d 100644
    // When an image filter is present, clamp to avoid flicking due to nearest
    // sampled image. For other cases, round out to ensure than any geometry is
    // not cut off.
+@@ -2134,6 +2177,7 @@ bool Canvas::Restore() {
+     element_entity.SetTransform(
+         Matrix::MakeTranslation(Vector3(subpass_texture_position)));
+ 
++    RecordBackdropWrite(element_entity);
+     if (element_entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
+       if (renderer_.GetDeviceCapabilities().SupportsFramebufferFetch()) {
+         ApplyFramebufferBlend(element_entity);
+@@ -2433,6 +2477,7 @@ void Canvas::AddRenderEntityToCurrentPass(Entity& entity, bool reuse_depth) {
+       Matrix::MakeTranslation(Vector3(-GetGlobalPassPosition())) *
+       entity.GetTransform());
+   entity.SetInheritedOpacity(transform_stack_.back().distributed_opacity);
++  RecordBackdropWrite(entity);
+   if (entity.GetBlendMode() == BlendMode::kSrcOver &&
+       entity.GetContents()->IsOpaque(entity.GetTransform())) {
+     entity.SetBlendMode(BlendMode::kSrc);
+@@ -2533,10 +2578,29 @@ void Canvas::SetBackdropData(
+   backdrop_count_ = backdrop_count;
+ }
+ 
++void Canvas::RecordBackdropWrite(const Entity& entity) {
++  if (!shared_backdrop_ || render_passes_.size() != 1u) {
++    return;
++  }
++  const auto coverage = entity.GetCoverage();
++  if (!coverage || backdrop_write_count_ == backdrop_writes_.size()) {
++    shared_backdrop_.reset();
++    return;
++  }
++  // Geometry coverage may exclude an antialias fringe. Depth and stencil
++  // updates alone don't change the color; clips can only shrink the write.
++  const auto write = Rect::Intersection(
++      coverage->Expand(1.0f), clip_coverage_stack_.CurrentClipCoverage());
++  if (write && !write->IsEmpty()) {
++    backdrop_writes_[backdrop_write_count_++] = *write;
++  }
++}
++
+ std::shared_ptr<Texture> Canvas::FlipBackdrop(Point global_pass_position,
+                                               bool should_remove_texture,
+                                               bool should_use_onscreen,
+                                               bool post_depth_increment) {
++  shared_backdrop_.reset();
+   LazyRenderingConfig rendering_config = std::move(render_passes_.back());
+   render_passes_.pop_back();
+ 
+@@ -2744,6 +2808,7 @@ void Canvas::EndReplay() {
+   render_passes_.back().GetInlinePassContext()->EndPass(
+       /*is_onscreen=*/!requires_readback_ && is_onscreen_);
+   backdrop_data_.clear();
++  shared_backdrop_.reset();
+ 
+   // If requires_readback_ was true, then we rendered to an offscreen texture
+   // instead of to the onscreen provided in the render target. Now we need to
+diff --git a/engine/src/flutter/impeller/display_list/canvas.h b/engine/src/flutter/impeller/display_list/canvas.h
+index 8ba4a82c6cf..0bc8ae140fc 100644
+--- a/engine/src/flutter/impeller/display_list/canvas.h
++++ b/engine/src/flutter/impeller/display_list/canvas.h
+@@ -5,6 +5,7 @@
+ #ifndef FLUTTER_IMPELLER_DISPLAY_LIST_CANVAS_H_
+ #define FLUTTER_IMPELLER_DISPLAY_LIST_CANVAS_H_
+ 
++#include <array>
+ #include <deque>
+ #include <functional>
+ #include <memory>
+@@ -331,6 +332,13 @@ class Canvas {
+   /// fetch (iOS Simulator and certain OpenGLES devices).
+   size_t backdrop_count_ = 0u;
+ 
++  // The last resolved root color and bounded writes recorded since then.
++  std::shared_ptr<Texture> shared_backdrop_;
++  std::array<Rect, 32> backdrop_writes_;
++  size_t backdrop_write_count_ = 0u;
++
++  void RecordBackdropWrite(const Entity& entity);
++
+   // All geometry objects created for regular draws can be stack allocated,
+   // but clip geometries must be cached for record/replay for backdrop filters
+   // and so must be kept alive longer.
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.cc
+index 578292e8448..979d0c529b2 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "impeller/renderer/backend/vulkan/context_vk.h"
++
++#include <array>
+ #include <thread>
+ #include <unordered_map>
+ 
+@@ -709,6 +711,7 @@ namespace {
+ struct OffscreenSubmitBatch {
+   ContextVK* context = nullptr;
+   bool failed = false;
++  std::optional<uint64_t> window_submission;
+ };
+ 
+ thread_local OffscreenSubmitBatch offscreen_submit_batch;
+@@ -737,6 +740,80 @@ bool ContextVK::EndOffscreenSubmitBatch() {
+   return SubmitPendingCommandBuffers();
+ }
+ 
++bool ContextVK::BeginWindowSubmitBatch() {
++  if (!BeginOffscreenSubmitBatch()) {
++    return false;
++  }
++  // Stamp host-buffer arenas before playback resets them. The window
++  // fence completes this submission even when it contains no prefix.
++  offscreen_submit_batch.window_submission =
++      submission_tracker_->RecordSubmission();
++  return true;
++}
++
++void ContextVK::EndWindowSubmitBatch() {
++  if (offscreen_submit_batch.context != this) {
++    return;
++  }
++  if (offscreen_submit_batch.window_submission) {
++    // No successful present took ownership of the recorded commands.
++    pending_command_buffers_.clear();
++    submission_tracker_->RecordCompletion(
++        *offscreen_submit_batch.window_submission);
++  }
++  offscreen_submit_batch = {};
++}
++
++ContextVK::WindowSubmission::~WindowSubmission() {
++  Complete();
++}
++
++void ContextVK::WindowSubmission::Complete() {
++  prefix.clear();
++  if (tracker) {
++    tracker->RecordCompletion(submission_id);
++    tracker.reset();
++  }
++}
++
++vk::Result ContextVK::SubmitWindowCommandBuffers(const vk::SubmitInfo& onscreen,
++                                                 vk::Fence fence,
++                                                 WindowSubmission& in_flight) {
++  if (offscreen_submit_batch.context != this ||
++      !offscreen_submit_batch.window_submission) {
++    return GetGraphicsQueue()->Submit(onscreen, fence);
++  }
++  if (offscreen_submit_batch.failed) {
++    return vk::Result::eErrorUnknown;
++  }
++
++  window_submit_buffers_.clear();
++  window_submit_buffers_.reserve(pending_command_buffers_.size());
++  for (const auto& buffer : pending_command_buffers_) {
++    auto& vk_buffer = CommandBufferVK::Cast(*buffer);
++    if (!vk_buffer.EndCommandBuffer()) {
++      return vk::Result::eErrorUnknown;
++    }
++    window_submit_buffers_.push_back(vk_buffer.GetCommandBuffer());
++  }
++  std::array<vk::SubmitInfo, 2> submissions{vk::SubmitInfo{}, onscreen};
++  // Only the onscreen pass waits on the swapchain acquire semaphore.
++  submissions.front().setCommandBuffers(window_submit_buffers_);
++  const auto result =
++      window_submit_buffers_.empty()
++          ? GetGraphicsQueue()->Submit(onscreen, fence)
++          : GetGraphicsQueue()->Submit(submissions, fence);
++  if (result == vk::Result::eSuccess) {
++    // The swapchain's fence covers both submissions. Keep all associated
++    // command buffers, transient allocations and textures alive until then.
++    in_flight.prefix.swap(pending_command_buffers_);
++    in_flight.tracker = submission_tracker_;
++    in_flight.submission_id = *offscreen_submit_batch.window_submission;
++    offscreen_submit_batch.window_submission.reset();
++  }
++  return result;
++}
++
+ bool ContextVK::DrainOffscreenBatchBeforeDirectSubmit(
+     const CommandQueue* queue) {
+   auto* context = offscreen_submit_batch.context;
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.h
+index 54cfa28e2e5..f51ce282591 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/context_vk.h
+@@ -281,6 +281,22 @@ class ContextVK final : public Context,
+ 
+   bool EndOffscreenSubmitBatch();
+ 
++  bool BeginWindowSubmitBatch();
++  void EndWindowSubmitBatch();
++
++  struct WindowSubmission {
++    std::vector<std::shared_ptr<CommandBuffer>> prefix;
++    std::shared_ptr<GpuSubmissionTracker> tracker;
++    uint64_t submission_id = 0u;
++
++    ~WindowSubmission();
++    void Complete();
++  };
++
++  vk::Result SubmitWindowCommandBuffers(const vk::SubmitInfo& onscreen,
++                                        vk::Fence fence,
++                                        WindowSubmission& in_flight);
++
+   // | Context |
+   [[nodiscard]] bool FinishQueue() override;
+ 
+@@ -351,6 +367,7 @@ class ContextVK final : public Context,
+   bool should_enable_surface_control_ = false;
+   bool should_batch_cmd_buffers_ = false;
+   std::vector<std::shared_ptr<CommandBuffer>> pending_command_buffers_;
++  std::vector<vk::CommandBuffer> window_submit_buffers_;
+ 
+   const uint64_t hash_;
+ 
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/queue_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/queue_vk.cc
+index a96e2b0882b..f1aef40e44e 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/queue_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/queue_vk.cc
+@@ -19,7 +19,7 @@ const QueueIndexVK& QueueVK::GetIndex() const {
+   return index_;
+ }
+ 
+-vk::Result QueueVK::Submit(const vk::SubmitInfo& submit_info,
++vk::Result QueueVK::Submit(vk::ArrayProxy<const vk::SubmitInfo> submit_info,
+                            const vk::Fence& fence) const {
+   Lock lock(queue_mutex_);
+   return queue_.submit(submit_info, fence);
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/queue_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/queue_vk.h
+index 2fcf7fba09d..80a69f72912 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/queue_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/queue_vk.h
+@@ -36,7 +36,7 @@ class QueueVK {
+ 
+   const QueueIndexVK& GetIndex() const;
+ 
+-  vk::Result Submit(const vk::SubmitInfo& submit_info,
++  vk::Result Submit(vk::ArrayProxy<const vk::SubmitInfo> submit_info,
+                     const vk::Fence& fence) const;
+ 
+   vk::Result Submit(const vk::Fence& fence) const;
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.cc
+index 6847863a29b..6d8207ed519 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.cc
+@@ -60,6 +60,7 @@ bool AHBFrameSynchronizerVK::WaitForFence(const vk::Device& device) {
+     return false;
+   }
+   acquire_fence_pending = false;
++  window_submission.Complete();
+   if (auto result = device.resetFences(*acquire);
+       result != vk::Result::eSuccess) {
+     VALIDATION_LOG << "Could not reset fence: " << vk::to_string(result);
+@@ -285,8 +286,8 @@ AHBSwapchainImplVK::SubmitSignalForPresentReady(
+   submit_info.setPSignalSemaphores(&sync->present_ready->GetHandle());
+   submit_info.setSignalSemaphoreCount(1);
+ 
+-  auto result = ContextVK::Cast(*context).GetGraphicsQueue()->Submit(
+-      submit_info, *sync->acquire);
++  auto result = ContextVK::Cast(*context).SubmitWindowCommandBuffers(
++      submit_info, *sync->acquire, sync->window_submission);
+   if (result != vk::Result::eSuccess) {
+     return nullptr;
+   }
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.h
+index 07444a3f68a..392b8d2a741 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/ahb/ahb_swapchain_impl_vk.h
+@@ -11,6 +11,7 @@
+ #include "flutter/fml/closure.h"
+ #include "impeller/base/thread.h"
+ #include "impeller/renderer/backend/vulkan/android/ahb_texture_source_vk.h"
++#include "impeller/renderer/backend/vulkan/context_vk.h"
+ #include "impeller/renderer/backend/vulkan/swapchain/ahb/ahb_texture_pool_vk.h"
+ #include "impeller/renderer/backend/vulkan/swapchain/ahb/external_semaphore_vk.h"
+ #include "impeller/renderer/backend/vulkan/swapchain/swapchain_transients_vk.h"
+@@ -32,6 +33,7 @@ struct AHBFrameSynchronizerVK {
+   vk::UniqueSemaphore render_ready = {};
+   std::shared_ptr<ExternalSemaphoreVK> present_ready;
+   std::shared_ptr<CommandBuffer> final_cmd_buffer;
++  ContextVK::WindowSubmission window_submission;
+   bool is_valid = false;
+ 
+   explicit AHBFrameSynchronizerVK(const vk::Device& device);
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+index daef7a9db97..918bccdb085 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+@@ -26,6 +26,7 @@ struct KHRFrameSynchronizerVK {
+   bool acquire_fence_pending = false;
+   vk::UniqueSemaphore render_ready;
+   std::shared_ptr<CommandBuffer> final_cmd_buffer;
++  ContextVK::WindowSubmission window_submission;
+   bool is_valid = false;
+   // Whether the renderer attached an onscreen command buffer to render to.
+   bool has_onscreen = false;
+@@ -59,6 +60,7 @@ struct KHRFrameSynchronizerVK {
+       return false;
+     }
+     acquire_fence_pending = false;
++    window_submission.Complete();
+     if (auto result = device.resetFences(*acquire);
+         result != vk::Result::eSuccess) {
+       VALIDATION_LOG << "Could not reset fence: " << vk::to_string(result);
+@@ -441,7 +443,7 @@ bool KHRSwapchainImplVK::Present(
+     return false;
+   }
+ 
+-  const auto& context = ContextVK::Cast(*context_strong);
++  auto& context = ContextVK::Cast(*context_strong);
+   const auto& sync = synchronizers_[current_frame_];
+   fml::ScopedCleanupClosure mark_frame_end(
+       [&context]() { context.GetGPUTracer()->MarkFrameEnd(); });
+@@ -489,8 +491,8 @@ bool KHRSwapchainImplVK::Present(
+     submit_info.setWaitSemaphores(*sync->render_ready);
+     submit_info.setSignalSemaphores(*present_semaphores_[index]);
+     submit_info.setCommandBuffers(vk_final_cmd_buffer);
+-    auto result =
+-        context.GetGraphicsQueue()->Submit(submit_info, *sync->acquire);
++    auto result = context.SubmitWindowCommandBuffers(
++        submit_info, *sync->acquire, sync->window_submission);
+     if (result != vk::Result::eSuccess) {
+       VALIDATION_LOG << "Could not wait on render semaphore: "
+                      << vk::to_string(result);
 diff --git a/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc b/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
-index 5a24b567103..c9dd52f8407 100644
+index 5a24b567103..6670ab6cecf 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
 +++ b/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
-@@ -30,6 +30,14 @@ void DisplayListBuilder::Restore() {
+@@ -30,6 +30,15 @@ void DisplayListBuilder::Restore() {
    builder_.Restore();
  }
  
@@ -133,7 +489,8 @@ index 5a24b567103..c9dd52f8407 100644
 +    const Rect& bounds,
 +    flutter::DlRuntimeEffectImageFilter::BackdropCapture capture) {
 +  using Filter = flutter::DlRuntimeEffectImageFilter;
-+  Filter filter(std::make_shared<const Filter::BackdropCapture>(std::move(capture)));
++  Filter filter(
++      std::make_shared<const Filter::BackdropCapture>(std::move(capture)));
 +  builder_.SaveLayer(bounds, nullptr, &filter);
 +}
 +
@@ -164,13 +521,45 @@ index a4117238383..1b94b64c345 100644
  
    void Scale(Size scale);
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-index 2a9bd727d8d..1f40c07e74f 100644
+index 2a9bd727d8d..c4cdae0e7ba 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-@@ -856,6 +856,31 @@ void ImpellerDisplayListBuilderDrawDisplayList(
+@@ -856,6 +856,65 @@ void ImpellerDisplayListBuilderDrawDisplayList(
    GetPeer(builder)->DrawDisplayList(*GetPeer(display_list), opacity);
  }
  
++static void SaveBackdrop(
++    ImpellerDisplayListBuilder builder,
++    const ImpellerRect& bounds,
++    const ImpellerRect* sample_bounds,
++    auto capture,
++    void* user_data,
++    void (*release)(void*)) {
++  GetPeer(builder)->SaveBackdrop(
++      ToImpellerType(bounds),
++      {
++          .sample_bounds = sample_bounds
++                               ? std::optional{ToImpellerType(*sample_bounds)}
++                               : std::nullopt,
++          .record =
++              [capture, data = std::shared_ptr<void>(user_data, release)](
++                  const std::shared_ptr<impeller::Texture>& texture,
++                  impeller::Point position, bool reused) {
++                const ImpellerPoint origin = {position.x, position.y};
++                if (!texture) {
++                  const ImpellerISize empty = {0, 0};
++                  return capture(data.get(), nullptr, &origin, &empty, false);
++                }
++                const auto size = texture->GetSize();
++                const ImpellerISize extent = {size.width, size.height};
++                auto image = Create<Texture>(
++                    impeller::Context::BackendType::kVulkan, texture);
++                return capture(data.get(), image.GetC(), &origin, &extent,
++                               reused);
++              },
++      });
++}
++
 +IMPELLER_EXTERN_C
 +void ImpellerDisplayListBuilderSaveBackdrop(
 +    ImpellerDisplayListBuilder builder,
@@ -178,29 +567,61 @@ index 2a9bd727d8d..1f40c07e74f 100644
 +    ImpellerBackdropTextureCallback capture,
 +    void* user_data,
 +    void (*release)(void*)) {
-+  GetPeer(builder)->SaveBackdrop(
-+      ToImpellerType(*bounds),
-+      [capture, data = std::shared_ptr<void>(user_data, release)](
-+          const std::shared_ptr<impeller::Texture>& texture,
-+          impeller::Point position) {
-+        const ImpellerPoint origin = {position.x, position.y};
-+        if (!texture) {
-+          const ImpellerISize empty = {0, 0};
-+          return capture(data.get(), nullptr, &origin, &empty);
-+        }
-+        const auto size = texture->GetSize();
-+        const ImpellerISize extent = {size.width, size.height};
-+        auto image =
-+            Create<Texture>(impeller::Context::BackendType::kVulkan, texture);
-+        return capture(data.get(), image.GetC(), &origin, &extent);
-+      });
++  SaveBackdrop(
++      builder, *bounds, nullptr,
++      [capture](void* data, ImpellerTexture texture, const ImpellerPoint* origin,
++                const ImpellerISize* size, bool) {
++        return capture(data, texture, origin, size);
++      },
++      user_data, release);
++}
++
++IMPELLER_EXTERN_C
++void ImpellerDisplayListBuilderSaveSharedBackdrop(
++    ImpellerDisplayListBuilder builder,
++    const ImpellerRect* bounds,
++    const ImpellerRect* sample_bounds,
++    ImpellerSharedBackdropTextureCallback capture,
++    void* user_data,
++    void (*release)(void*)) {
++  SaveBackdrop(builder, *bounds, sample_bounds, capture, user_data, release);
 +}
 +
  IMPELLER_EXTERN_C
  ImpellerSurface ImpellerSurfaceCreateVulkanOffscreenNew(
      ImpellerContext context,
+@@ -957,6 +1016,29 @@ bool ImpellerContextSubmitVulkanOffscreenBatch(
+ #endif
+ }
+ 
++IMPELLER_EXTERN_C
++bool ImpellerContextBeginVulkanWindowBatch(
++    [[maybe_unused]] ImpellerContext context) {
++#if IMPELLER_ENABLE_VULKAN
++  auto* peer = GetPeer(context);
++  return peer && peer->IsVulkan() &&
++         impeller::ContextVK::Cast(*peer->GetContext()).BeginWindowSubmitBatch();
++#else
++  return false;
++#endif
++}
++
++IMPELLER_EXTERN_C
++void ImpellerContextEndVulkanWindowBatch(
++    [[maybe_unused]] ImpellerContext context) {
++#if IMPELLER_ENABLE_VULKAN
++  auto* peer = GetPeer(context);
++  if (peer && peer->IsVulkan()) {
++    impeller::ContextVK::Cast(*peer->GetContext()).EndWindowSubmitBatch();
++  }
++#endif
++}
++
+ IMPELLER_EXTERN_C
+ bool ImpellerSurfacePresent(ImpellerSurface surface) {
+   return GetPeer(surface)->Present();
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
-index 57dbc468db9..02f09ff3b1f 100644
+index 57dbc468db9..e74f9ecf1c9 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
 @@ -91,7 +91,7 @@ IMPELLER_EXTERN_C_BEGIN
@@ -208,11 +629,11 @@ index 57dbc468db9..02f09ff3b1f 100644
  /// extensions change.
  ///
 -#define IMPELLER_MINION_EXTENSIONS 8
-+#define IMPELLER_MINION_EXTENSIONS 9
++#define IMPELLER_MINION_EXTENSIONS 10
  
  //------------------------------------------------------------------------------
  /// The current Impeller API version.
-@@ -2488,6 +2488,28 @@ void ImpellerDisplayListBuilderDrawDisplayList(
+@@ -2488,6 +2488,57 @@ void ImpellerDisplayListBuilderDrawDisplayList(
      ImpellerDisplayList IMPELLER_NONNULL display_list,
      float opacity);
  
@@ -237,6 +658,35 @@ index 57dbc468db9..02f09ff3b1f 100644
 +    ImpellerBackdropTextureCallback IMPELLER_NONNULL capture,
 +    void* IMPELLER_NONNULL user_data,
 +    void (*IMPELLER_NONNULL release)(void* IMPELLER_NONNULL user_data));
++
++/// Like SaveBackdrop, with the full device-pixel source footprint, including
++/// padding. The callback receives true for a reused GPU color snapshot.
++typedef bool (*ImpellerSharedBackdropTextureCallback)(
++    void* IMPELLER_NONNULL user_data,
++    ImpellerTexture IMPELLER_NULLABLE texture,
++    const ImpellerPoint* IMPELLER_NONNULL origin,
++    const ImpellerISize* IMPELLER_NONNULL size,
++    bool reused);
++
++IMPELLER_EXPORT
++void ImpellerDisplayListBuilderSaveSharedBackdrop(
++    ImpellerDisplayListBuilder IMPELLER_NONNULL builder,
++    const ImpellerRect* IMPELLER_NONNULL bounds,
++    const ImpellerRect* IMPELLER_NONNULL sample_bounds,
++    ImpellerSharedBackdropTextureCallback IMPELLER_NONNULL capture,
++    void* IMPELLER_NONNULL user_data,
++    void (*IMPELLER_NONNULL release)(void* IMPELLER_NONNULL user_data));
++
++/// Begin recording one Android Vulkan window frame. Present submits both
++/// the intermediate passes and the onscreen pass. End must be called even
++/// if drawing or presenting fails. Direct uploads may submit separately.
++IMPELLER_EXPORT
++bool ImpellerContextBeginVulkanWindowBatch(
++    ImpellerContext IMPELLER_NONNULL context);
++
++IMPELLER_EXPORT
++void ImpellerContextEndVulkanWindowBatch(
++    ImpellerContext IMPELLER_NONNULL context);
 +
  //------------------------------------------------------------------------------
  /// @brief      Draw a paragraph at the specified point.
