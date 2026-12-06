@@ -10,7 +10,7 @@
  
  #include "impeller/toolkit/interop/formats.h"
  
-@@ -172,6 +175,39 @@
+@@ -172,6 +175,41 @@
    );
  }
  
@@ -41,9 +41,11 @@
 +    transforms[i] = {scale, 0.0f, dst.x, dst.y};
 +    rects[i] = rect;
 +  }
++  const flutter::DlPaint paint;
 +  builder_.DrawAtlas(texture.MakeImage(), transforms.data(), rects.data(),
-+                     nullptr, count, flutter::DlBlendMode::kSrcOver,
-+                     flutter::DlImageSampling::kLinear, nullptr);
++                     nullptr, static_cast<int>(count),
++                     flutter::DlBlendMode::kSrcOver,
++                     flutter::DlImageSampling::kLinear, nullptr, &paint);
 +  return true;
 +}
 +
