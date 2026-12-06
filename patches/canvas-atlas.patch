@@ -1,0 +1,108 @@
+--- a/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
+@@ -3,6 +3,9 @@
+ // found in the LICENSE file.
+ 
+ #include "impeller/toolkit/interop/dl_builder.h"
++
++#include <array>
++#include <cmath>
+ 
+ #include "impeller/toolkit/interop/formats.h"
+ 
+@@ -172,6 +175,39 @@
+   );
+ }
+ 
++bool DisplayListBuilder::DrawTextureAtlas(const Texture& texture,
++                                         const ImpellerRect& source,
++                                         const ImpellerRect* destinations,
++                                         size_t count) {
++  constexpr size_t kMaxSprites = 64;
++  if (count < 2 || count > kMaxSprites || source.width <= 0 ||
++      source.height <= 0 || !std::isfinite(source.width) ||
++      !std::isfinite(source.height) || !std::isfinite(source.x) ||
++      !std::isfinite(source.y)) {
++    return false;
++  }
++
++  std::array<flutter::DlRSTransform, kMaxSprites> transforms;
++  std::array<flutter::DlRect, kMaxSprites> rects;
++  const auto rect = ToImpellerType(source);
++  for (size_t i = 0; i < count; ++i) {
++    const auto& dst = destinations[i];
++    const float scale = dst.width / source.width;
++    if (!std::isfinite(scale) || scale <= 0 ||
++        !std::isfinite(dst.height) || dst.height <= 0 ||
++        std::abs(dst.height - source.height * scale) > 0.0001f ||
++        !std::isfinite(dst.x) || !std::isfinite(dst.y)) {
++      return false;
++    }
++    transforms[i] = {scale, 0.0f, dst.x, dst.y};
++    rects[i] = rect;
++  }
++  builder_.DrawAtlas(texture.MakeImage(), transforms.data(), rects.data(),
++                     nullptr, count, flutter::DlBlendMode::kSrcOver,
++                     flutter::DlImageSampling::kLinear, nullptr);
++  return true;
++}
++
+ void DisplayListBuilder::DrawParagraph(const Paragraph& paragraph,
+                                        Point point) {
+   const auto& handle = paragraph.GetHandle();
+--- a/engine/src/flutter/impeller/toolkit/interop/dl_builder.h
++++ b/engine/src/flutter/impeller/toolkit/interop/dl_builder.h
+@@ -106,6 +106,11 @@
+                        flutter::DlImageSampling sampling,
+                        const Paint* paint);
+ 
++  bool DrawTextureAtlas(const Texture& texture,
++                        const ImpellerRect& source,
++                        const ImpellerRect* destinations,
++                        size_t count);
++
+   void DrawDisplayList(const DisplayList& dl, Scalar opacity);
+ 
+   void DrawParagraph(const Paragraph& paragraph, Point point);
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+@@ -815,6 +815,20 @@
+ }
+ 
+ IMPELLER_EXTERN_C
++bool ImpellerDisplayListBuilderDrawTextureAtlas(
++    ImpellerDisplayListBuilder builder,
++    ImpellerTexture texture,
++    const ImpellerRect* source,
++    const ImpellerRect* destinations,
++    size_t count) {
++  if (!builder || !texture || !source || !destinations) {
++    return false;
++  }
++  return GetPeer(builder)->DrawTextureAtlas(*GetPeer(texture), *source,
++                                           destinations, count);
++}
++
++IMPELLER_EXTERN_C
+ void ImpellerColorSourceRetain(ImpellerColorSource color_source) {
+   ObjectBase::SafeRetain(color_source);
+ }
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+@@ -2324,6 +2324,16 @@
+     ImpellerTextureSampling sampling,
+     ImpellerPaint IMPELLER_NULLABLE paint);
+ 
++/// Records an ordered batch of 2 to 64 opaque, uniformly scaled sprites
++/// from the same source region. Returns false without recording on failure.
++IMPELLER_EXPORT
++bool ImpellerDisplayListBuilderDrawTextureAtlas(
++    ImpellerDisplayListBuilder IMPELLER_NONNULL builder,
++    ImpellerTexture IMPELLER_NONNULL texture,
++    const ImpellerRect* IMPELLER_NONNULL source,
++    const ImpellerRect* IMPELLER_NONNULL destinations,
++    size_t count);
++
+ //------------------------------------------------------------------------------
+ // Typography Context
+ //------------------------------------------------------------------------------
