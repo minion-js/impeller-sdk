@@ -57,10 +57,10 @@
    if (!cmd_buffer) {
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-@@ -46,6 +46,7 @@
- #endif  // IMPELLER_ENABLE_METAL
-
- #if IMPELLER_ENABLE_VULKAN
+@@ -61,6 +61,7 @@
+ #include "impeller/entity/contents/runtime_effect_contents.h"
+ #include "impeller/renderer/backend/vulkan/context_vk.h"
+ #include "impeller/renderer/backend/vulkan/pipeline_library_vk.h"
 +#include "impeller/renderer/backend/vulkan/texture_vk.h"
  #include "impeller/toolkit/interop/backend/vulkan/context_vk.h"
  #include "impeller/toolkit/interop/backend/vulkan/surface_vk.h"
@@ -87,7 +87,7 @@
 +  }
 +
 +  TextureDescriptor desc;
-+  desc.storage_mode = StorageMode::kDevicePrivate;
++  desc.storage_mode = StorageMode::kHostVisible;
 +  desc.type = TextureType::kTexture2D;
 +  desc.format = ToImpellerType(descriptor->pixel_format);
 +  desc.size = ToImpellerType(descriptor->size);
