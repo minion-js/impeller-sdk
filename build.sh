@@ -108,6 +108,7 @@ apply_patch() {
     git apply --whitespace=nowarn "$PATCH"
     git apply --whitespace=nowarn "$ROOT/patches/vulkan-pixel-writer.patch"
     git apply --whitespace=nowarn "$ROOT/patches/canvas-atlas.patch"
+    git apply --whitespace=nowarn "$ROOT/patches/live-backdrop.patch"
     log "Applied the Minion patches"
 }
 
@@ -183,6 +184,7 @@ package_sdk() {
     cp "$PATCH" "$extra/interop.patch"
     cp "$ROOT/patches/vulkan-pixel-writer.patch" "$extra/vulkan-pixel-writer.patch"
     cp "$ROOT/patches/canvas-atlas.patch" "$extra/canvas-atlas.patch"
+    cp "$ROOT/patches/live-backdrop.patch" "$extra/live-backdrop.patch"
     # Flutter's CI adds LICENSE.sdk.md to the published SDK zips; this is the same pointer.
     cat > "$extra/LICENSE.sdk.md" <<EOF
 # Minion Impeller SDK
@@ -205,7 +207,7 @@ Release: $REVISION-minion.$MINION_RELEASE
 The patched header defines \`IMPELLER_MINION_EXTENSIONS\`. The libraries and headers are
 Flutter engine code under the BSD-3-Clause license in \`LICENSE\`.
 EOF
-    (cd "$extra" && zip -q "$archive" LICENSE LICENSE.sdk.md THIRD_PARTY_LICENSES interop.patch vulkan-pixel-writer.patch canvas-atlas.patch MINION.md)
+    (cd "$extra" && zip -q "$archive" LICENSE LICENSE.sdk.md THIRD_PARTY_LICENSES interop.patch vulkan-pixel-writer.patch canvas-atlas.patch live-backdrop.patch MINION.md)
     rm -rf "$extra"
 
     log "Packaged $archive"

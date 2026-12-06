@@ -1,0 +1,418 @@
+--- a/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h
++++ b/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h
+@@ -4,6 +4,9 @@
+ 
+ #ifndef FLUTTER_DISPLAY_LIST_EFFECTS_IMAGE_FILTERS_DL_RUNTIME_EFFECT_IMAGE_FILTER_H_
+ #define FLUTTER_DISPLAY_LIST_EFFECTS_IMAGE_FILTERS_DL_RUNTIME_EFFECT_IMAGE_FILTER_H_
++
++#include <cstddef>
++#include <cstdint>
+ 
+ #include "display_list/effects/dl_image_filter.h"
+ 
+@@ -14,6 +17,32 @@
+ 
+ class DlRuntimeEffectImageFilter final : public DlImageFilter {
+  public:
++  struct BackdropStage {
++    std::shared_ptr<impeller::RuntimeStage> stage;
++    std::shared_ptr<std::vector<uint8_t>> uniforms;
++    impeller::ISize size;
++    size_t sampler_count = 0;
++    uint8_t sharp_samplers = 0;
++  };
++
++  // A backdrop material consumes the resolve texture at its position in the
++  // display list. Input stages retain their size and uniforms until playback.
++  struct LiveBackdrop {
++    DlRect bounds;
++    DlRect crop;
++    impeller::ISize capture_size;
++    bool flip_capture = false;
++    std::vector<BackdropStage> stages;
++    BackdropStage material;
++    void* failure_context = nullptr;
++    void (*on_failure)(void*) = nullptr;
++  };
++
++  explicit DlRuntimeEffectImageFilter(std::shared_ptr<const LiveBackdrop> live)
++      : live_backdrop_(std::move(live)) {}
++
++  const LiveBackdrop* live_backdrop() const { return live_backdrop_.get(); }
++
+   explicit DlRuntimeEffectImageFilter(
+       sk_sp<DlRuntimeEffect> runtime_effect,
+       std::vector<std::shared_ptr<DlColorSource>> samplers,
+@@ -25,6 +54,9 @@
+         input_sampling_(input_sampling) {}
+ 
+   std::shared_ptr<DlImageFilter> shared() const override {
++    if (live_backdrop_) {
++      return std::make_shared<DlRuntimeEffectImageFilter>(live_backdrop_);
++    }
+     return std::make_shared<DlRuntimeEffectImageFilter>(
+         this->runtime_effect_, this->samplers_, this->uniform_data_,
+         this->input_sampling_);
+@@ -79,7 +111,8 @@
+   sk_sp<DlRuntimeEffect> runtime_effect_;
+   std::vector<std::shared_ptr<DlColorSource>> samplers_;
+   std::shared_ptr<std::vector<uint8_t>> uniform_data_;
+-  DlImageSampling input_sampling_;
++  DlImageSampling input_sampling_ = DlImageSampling::kLinear;
++  std::shared_ptr<const LiveBackdrop> live_backdrop_;
+ };
+ 
+ }  // namespace flutter
+--- a/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.cc
++++ b/engine/src/flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.cc
+@@ -42,6 +42,9 @@
+ bool DlRuntimeEffectImageFilter::equals_(const DlImageFilter& other) const {
+   FML_DCHECK(other.type() == DlImageFilterType::kRuntimeEffect);
+   auto that = static_cast<const DlRuntimeEffectImageFilter*>(&other);
++  if (live_backdrop_ || that->live_backdrop_) {
++    return live_backdrop_ == that->live_backdrop_;
++  }
+   if (runtime_effect_ != that->runtime_effect_ ||
+       samplers_.size() != that->samplers().size() ||
+       uniform_data_->size() != that->uniform_data()->size() ||
+--- a/engine/src/flutter/impeller/display_list/canvas.h
++++ b/engine/src/flutter/impeller/display_list/canvas.h
+@@ -406,6 +406,11 @@
+ 
+   void AddRenderEntityToCurrentPass(Entity& entity, bool reuse_depth = false);
+ 
++  // Only root passes can share their resolved color texture. Track the union
++  // of subsequent writes until the next material needs a fresh resolve.
++  std::shared_ptr<Texture> live_backdrop_texture_;
++  std::optional<Rect> live_backdrop_writes_;
++
+   /// Returns true if this operation is consistent with a DrawShadow-like
+   /// operation.
+   static bool IsShadowBlurDrawOperation(const Paint& paint);
+--- a/engine/src/flutter/impeller/display_list/canvas.cc
++++ b/engine/src/flutter/impeller/display_list/canvas.cc
+@@ -15,6 +15,9 @@
+ #include "display_list/effects/dl_color_filter.h"
+ #include "display_list/effects/dl_color_source.h"
+ #include "display_list/effects/dl_image_filter.h"
++#include "display_list/effects/image_filters/dl_runtime_effect_image_filter.h"
++#include "impeller/entity/contents/runtime_effect_contents.h"
++#include "impeller/entity/geometry/rect_geometry.h"
+ #include "display_list/image/dl_image.h"
+ #include "flutter/fml/logging.h"
+ #include "flutter/fml/trace_event.h"
+@@ -1823,6 +1826,95 @@
+       .Intersection(current_clip_coverage);
+ }
+ 
++namespace {
++
++using LiveBackdrop = flutter::DlRuntimeEffectImageFilter::LiveBackdrop;
++using BackdropStage = flutter::DlRuntimeEffectImageFilter::BackdropStage;
++
++std::shared_ptr<RuntimeEffectContents> BindBackdropStage(
++    const BackdropStage& stage,
++    const Geometry* geometry,
++    const std::shared_ptr<Texture>& filtered,
++    const std::shared_ptr<Texture>& sharp) {
++  SamplerDescriptor sampling;
++  sampling.min_filter = sampling.mag_filter = MinMagFilter::kLinear;
++  std::vector<RuntimeEffectContents::TextureInput> inputs;
++  inputs.reserve(stage.sampler_count);
++  for (size_t i = 0; i < stage.sampler_count; ++i) {
++    inputs.push_back({sampling, stage.sharp_samplers & (1u << i) ? sharp : filtered});
++  }
++  auto effect = std::make_shared<RuntimeEffectContents>(geometry);
++  effect->SetRuntimeStage(stage.stage);
++  effect->SetUniformData(stage.uniforms);
++  effect->SetTextureInputs(std::move(inputs));
++  return effect;
++}
++
++std::shared_ptr<RuntimeEffectContents> RenderLiveBackdrop(
++    const ContentContext& renderer,
++    const LiveBackdrop& backdrop,
++    const std::shared_ptr<Texture>& resolved,
++    Point origin,
++    const Geometry* geometry) {
++  if (!resolved) {
++    return nullptr;
++  }
++  auto context = renderer.GetContext();
++  auto commands = context->CreateCommandBuffer();
++  if (!commands) {
++    return nullptr;
++  }
++  constexpr auto label = "Live backdrop";
++  const auto subpass = [&](ISize size, const ContentContext::SubpassCallback& draw)
++      -> std::shared_ptr<Texture> {
++    auto target = renderer.GetRenderTargetCache()->CreateOffscreen(
++        *context, size, 1, label, RenderTarget::kDefaultColorAttachmentConfig,
++        RenderTarget::kDefaultStencilAttachmentConfig, nullptr, nullptr,
++        PixelFormat::kR8G8B8A8UNormInt);
++    auto result = renderer.MakeSubpass(label, target, commands, draw);
++    return result.ok() ? result.value().GetRenderTargetTexture() : nullptr;
++  };
++  const auto sharp = subpass(backdrop.capture_size, [&](const auto& content, auto& pass) {
++    auto copy = TextureContents::MakeRect(Rect::MakeSize(backdrop.capture_size));
++    copy->SetTexture(resolved);
++    copy->SetSourceRect(backdrop.crop.Shift(-origin));
++    copy->SetStencilEnabled(false);
++    SamplerDescriptor sampling;
++    sampling.min_filter = sampling.mag_filter = MinMagFilter::kLinear;
++    copy->SetSamplerDescriptor(sampling);
++    Entity entity;
++    entity.SetBlendMode(BlendMode::kSrc);
++    if (backdrop.flip_capture) {
++      entity.SetTransform(
++          Matrix::MakeTranslation({0, static_cast<Scalar>(backdrop.capture_size.height), 0}) *
++          Matrix::MakeScale({1, -1, 1}));
++    }
++    return copy->Render(content, entity, pass);
++  });
++  if (!sharp) {
++    return nullptr;
++  }
++  auto filtered = sharp;
++  for (const auto& stage : backdrop.stages) {
++    filtered = subpass(stage.size, [&](const auto& content, auto& pass) {
++      FillRectGeometry rect(Rect::MakeSize(stage.size));
++      auto effect = BindBackdropStage(stage, &rect, filtered, sharp);
++      Entity entity;
++      entity.SetClipDepth(1);
++      return effect->Render(content, entity, pass);
++    });
++    if (!filtered) {
++      return nullptr;
++    }
++  }
++  if (!context->EnqueueCommandBuffer(std::move(commands))) {
++    return nullptr;
++  }
++  return BindBackdropStage(backdrop.material, geometry, filtered, sharp);
++}
++
++}  // namespace
++
+ void Canvas::SaveLayer(const Paint& paint,
+                        std::optional<Rect> bounds,
+                        const flutter::DlImageFilter* backdrop_filter,
+@@ -1870,6 +1962,50 @@
+   }
+ 
+   auto subpass_coverage = maybe_subpass_coverage.value();
++
++  if (const auto* runtime = backdrop_filter
++                                ? backdrop_filter->asRuntimeEffectFilter()
++                                : nullptr;
++      runtime && runtime->live_backdrop()) {
++    const auto& live = *runtime->live_backdrop();
++    if (render_passes_.size() != 1u || !bounds) {
++      live.on_failure(live.failure_context);
++      Save(total_content_depth);
++      return;
++    }
++    backdrop_count_--;
++    const bool more_backdrops = backdrop_count_ != 0;
++    const auto sample = live.crop.Expand(1.0f);
++    const bool reuse = live_backdrop_texture_ &&
++        (!live_backdrop_writes_ || !live_backdrop_writes_->IntersectsWithRect(sample));
++    auto texture = reuse ? live_backdrop_texture_ :
++        FlipBackdrop(GetGlobalPassPosition(), more_backdrops,
++                     !more_backdrops && renderer_.GetDeviceCapabilities().SupportsFramebufferFetch());
++    if (!more_backdrops) {
++      live_backdrop_texture_.reset();
++    } else if (!reuse) {
++      live_backdrop_texture_ = texture;
++      live_backdrop_writes_.reset();
++    }
++
++    FillRectGeometry geometry(Rect::MakeSize(live.material.size));
++    auto material = RenderLiveBackdrop(renderer_, live, texture, GetGlobalPassPosition(), &geometry);
++    if (material) {
++      Entity entity;
++      const auto origin = live.bounds.GetOrigin();
++      entity.SetTransform(GetCurrentTransform() *
++          Matrix::MakeTranslation({origin.x, origin.y, 0}) *
++          Matrix::MakeScale({live.bounds.GetWidth() / live.material.size.width,
++                             live.bounds.GetHeight() / live.material.size.height, 1}));
++      entity.SetContents(std::move(material));
++      AddRenderEntityToCurrentPass(entity);
++    } else {
++      live.on_failure(live.failure_context);
++    }
++    Save(total_content_depth);
++    return;
++  }
++  live_backdrop_texture_.reset();
+ 
+   // When an image filter is present, clamp to avoid flicking due to nearest
+   // sampled image. For other cases, round out to ensure than any geometry is
+@@ -2433,6 +2569,17 @@
+       Matrix::MakeTranslation(Vector3(-GetGlobalPassPosition())) *
+       entity.GetTransform());
+   entity.SetInheritedOpacity(transform_stack_.back().distributed_opacity);
++  if (live_backdrop_texture_) {
++    auto coverage = entity.GetCoverage();
++    if (!coverage || !coverage->IsFinite() ||
++        entity.GetBlendMode() > Entity::kLastPipelineBlendMode) {
++      live_backdrop_texture_.reset();
++    } else {
++      live_backdrop_writes_ = live_backdrop_writes_
++                                ? live_backdrop_writes_->Union(*coverage)
++                                : coverage;
++    }
++  }
+   if (entity.GetBlendMode() == BlendMode::kSrcOver &&
+       entity.GetContents()->IsOpaque(entity.GetTransform())) {
+     entity.SetBlendMode(BlendMode::kSrc);
+@@ -2744,6 +2891,8 @@
+   render_passes_.back().GetInlinePassContext()->EndPass(
+       /*is_onscreen=*/!requires_readback_ && is_onscreen_);
+   backdrop_data_.clear();
++  live_backdrop_texture_.reset();
++  live_backdrop_writes_.reset();
+ 
+   // If requires_readback_ was true, then we rendered to an offscreen texture
+   // instead of to the onscreen provided in the render target. Now we need to
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+@@ -2588,6 +2588,33 @@
+     const ImpellerRect* IMPELLER_NONNULL destinations,
+     size_t count);
+ 
++/// One Vulkan runtime-effect draw within a live backdrop material.
++typedef struct {
++  ImpellerFragmentProgram IMPELLER_NONNULL program;
++  const uint8_t* IMPELLER_NULLABLE uniforms;
++  size_t uniforms_length;
++  ImpellerISize size;
++  size_t sampler_count;
++  /// Bit i selects the sharp capture for sampler i. The other samplers
++  /// use the preceding pass, or the capture for the first pass.
++  uint8_t sharp_samplers;
++} ImpellerLiveBackdropStage;
++
++/// Sample the current render pass at this point in the display list. The
++/// region is expressed in device pixels, the material bounds in local pixels.
++/// All uniforms and stage handles are retained by the recorded operation.
++IMPELLER_EXPORT bool ImpellerDisplayListBuilderDrawLiveBackdrop(
++    ImpellerDisplayListBuilder IMPELLER_NONNULL builder,
++    const ImpellerRect* IMPELLER_NONNULL bounds,
++    const ImpellerRect* IMPELLER_NONNULL crop,
++    const ImpellerISize* IMPELLER_NONNULL capture_size,
++    bool flip_capture,
++    const ImpellerLiveBackdropStage* IMPELLER_NULLABLE stages,
++    size_t count,
++    const ImpellerLiveBackdropStage* IMPELLER_NONNULL material,
++    void* IMPELLER_NONNULL failure_context,
++    void (*IMPELLER_NONNULL on_failure)(void* IMPELLER_NONNULL));
++
+ //------------------------------------------------------------------------------
+ // Typography Context
+ //------------------------------------------------------------------------------
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+@@ -1040,6 +1040,64 @@
+ }
+ 
+ IMPELLER_EXTERN_C
++bool ImpellerDisplayListBuilderDrawLiveBackdrop(
++    ImpellerDisplayListBuilder builder,
++    const ImpellerRect* bounds,
++    const ImpellerRect* crop,
++    const ImpellerISize* capture_size,
++    bool flip_capture,
++    const ImpellerLiveBackdropStage* stages,
++    size_t count,
++    const ImpellerLiveBackdropStage* material,
++    void* failure_context,
++    void (*on_failure)(void*)) {
++  using Filter = flutter::DlRuntimeEffectImageFilter;
++  if (!builder || !bounds || !crop || !capture_size || !material || !on_failure ||
++      count > 3 || (count && !stages) || ToImpellerType(*capture_size).IsEmpty() ||
++      !ToImpellerType(*crop).IsFinite() || ToImpellerType(*crop).IsEmpty()) {
++    return false;
++  }
++  const auto copy = [](const ImpellerLiveBackdropStage& input,
++                       Filter::BackdropStage& output) {
++    if (!input.program || input.sampler_count > 2 ||
++        (input.uniforms_length && !input.uniforms) ||
++        ToImpellerType(input.size).IsEmpty()) {
++      return false;
++    }
++    output.stage = GetPeer(input.program)->FindRuntimeStage(RuntimeStageBackend::kVulkan);
++    if (!output.stage) {
++      return false;
++    }
++    output.uniforms = std::make_shared<std::vector<uint8_t>>();
++    if (input.uniforms_length) {
++      output.uniforms->assign(input.uniforms, input.uniforms + input.uniforms_length);
++    }
++    output.size = ToImpellerType(input.size);
++    output.sampler_count = input.sampler_count;
++    output.sharp_samplers = input.sharp_samplers;
++    return true;
++  };
++  auto backdrop = std::make_shared<Filter::LiveBackdrop>();
++  backdrop->bounds = ToImpellerType(*bounds);
++  backdrop->crop = ToImpellerType(*crop);
++  backdrop->capture_size = ToImpellerType(*capture_size);
++  backdrop->flip_capture = flip_capture;
++  backdrop->failure_context = failure_context;
++  backdrop->on_failure = on_failure;
++  backdrop->stages.resize(count);
++  for (size_t i = 0; i < count; ++i) {
++    if (!copy(stages[i], backdrop->stages[i])) {
++      return false;
++    }
++  }
++  if (!copy(*material, backdrop->material)) {
++    return false;
++  }
++  GetPeer(builder)->DrawLiveBackdrop(ToImpellerType(*bounds), std::move(backdrop));
++  return true;
++}
++
++IMPELLER_EXTERN_C
+ void ImpellerColorSourceRetain(ImpellerColorSource color_source) {
+   ObjectBase::SafeRetain(color_source);
+ }
+--- a/engine/src/flutter/impeller/toolkit/interop/dl_builder.h
++++ b/engine/src/flutter/impeller/toolkit/interop/dl_builder.h
+@@ -7,6 +7,7 @@
+ 
+ #include "flutter/display_list/dl_builder.h"
+ #include "flutter/display_list/dl_canvas.h"
++#include "flutter/display_list/effects/image_filters/dl_runtime_effect_image_filter.h"
+ #include "impeller/geometry/scalar.h"
+ #include "impeller/geometry/size.h"
+ #include "impeller/toolkit/interop/dl.h"
+@@ -38,6 +39,10 @@
+   void SaveLayer(const Rect& bounds,
+                  const Paint* paint,
+                  const ImageFilter* backdrop);
++
++  void DrawLiveBackdrop(
++      const Rect& bounds,
++      std::shared_ptr<const flutter::DlRuntimeEffectImageFilter::LiveBackdrop> backdrop);
+ 
+   void Restore();
+ 
+--- a/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/dl_builder.cc
+@@ -27,6 +27,14 @@
+       bounds,                                           //
+       paint == nullptr ? nullptr : &paint->GetPaint(),  //
+       backdrop == nullptr ? nullptr : backdrop->GetImageFilter().get());
++}
++
++void DisplayListBuilder::DrawLiveBackdrop(
++    const Rect& bounds,
++    std::shared_ptr<const flutter::DlRuntimeEffectImageFilter::LiveBackdrop> backdrop) {
++  flutter::DlRuntimeEffectImageFilter filter(std::move(backdrop));
++  builder_.SaveLayer(bounds, nullptr, &filter);
++  builder_.Restore();
+ }
+ 
+ void DisplayListBuilder::Restore() {
