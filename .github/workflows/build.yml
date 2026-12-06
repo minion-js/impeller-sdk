@@ -152,5 +152,5 @@ jobs:
                       gh release create "$tag" impeller-sdk-*.zip SHA256SUMS \
                           --target "$GITHUB_SHA" \
                           --title "$tag" \
-                          --notes "Impeller interop SDK for Android and iOS built from flutter/flutter@$revision with patches/interop.patch."
+                          --notes "Impeller interop SDK built from flutter/flutter@$revision with the Minion patches."
                   fi

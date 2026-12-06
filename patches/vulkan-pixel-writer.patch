@@ -1,0 +1,129 @@
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/texture_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/texture_vk.h
+@@ -39,6 +39,10 @@
+   vk::ImageView GetRenderTargetView(uint32_t mip_level = 0,
+                                     uint32_t array_layer = 0) const;
+
++  using PixelWriter = bool (*)(uint8_t*, size_t, void*);
++  // The writer runs synchronously against mapped Vulkan staging memory.
++  bool SetContentsWithWriter(PixelWriter writer, void* user_data);
++
+   bool SetLayout(const BarrierVK& barrier) const;
+
+   vk::ImageLayout SetLayoutWithoutEncoding(vk::ImageLayout layout) const;
+@@ -75,6 +79,10 @@
+                                               uint32_t slice = 0u) const;
+
+  private:
++  bool Upload(std::shared_ptr<Context> context,
++              std::shared_ptr<DeviceBuffer> staging_buffer,
++              size_t slice);
++
+   std::weak_ptr<Context> context_;
+   std::shared_ptr<TextureSourceVK> source_;
+   bool has_validation_layers_ = false;
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/texture_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/texture_vk.cc
+@@ -81,6 +81,30 @@
+     return false;
+   }
+
++  return Upload(std::move(context), std::move(staging_buffer), slice);
++}
++
++bool TextureVK::SetContentsWithWriter(PixelWriter writer, void* user_data) {
++  auto context = context_.lock();
++  if (!IsValid() || !context || !writer) {
++    return false;
++  }
++  DeviceBufferDescriptor descriptor;
++  descriptor.storage_mode = StorageMode::kHostVisible;
++  descriptor.size = GetTextureDescriptor().GetByteSizeOfBaseMipLevel();
++  auto staging = context->GetResourceAllocator()->CreateBuffer(descriptor);
++  auto* data = staging ? staging->OnGetContents() : nullptr;
++  if (!data || !writer(data, descriptor.size, user_data)) {
++    return false;
++  }
++  staging->Flush();
++  return Upload(std::move(context), std::move(staging), 0u);
++}
++
++bool TextureVK::Upload(std::shared_ptr<Context> context,
++                       std::shared_ptr<DeviceBuffer> staging_buffer,
++                       size_t slice) {
++  const auto& desc = GetTextureDescriptor();
+   auto cmd_buffer = context->CreateCommandBuffer();
+
+   if (!cmd_buffer) {
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+@@ -46,6 +46,7 @@
+ #endif  // IMPELLER_ENABLE_METAL
+
+ #if IMPELLER_ENABLE_VULKAN
++#include "impeller/renderer/backend/vulkan/texture_vk.h"
+ #include "impeller/toolkit/interop/backend/vulkan/context_vk.h"
+ #include "impeller/toolkit/interop/backend/vulkan/surface_vk.h"
+ #include "impeller/toolkit/interop/backend/vulkan/swapchain_vk.h"
+@@ -636,6 +637,39 @@
+     }
+   }
+   return texture.Leak();
++}
++
++IMPELLER_EXTERN_C
++ImpellerTexture ImpellerTextureCreateVulkanWithPixelWriterNew(
++    ImpellerContext context,
++    const ImpellerTextureDescriptor* descriptor,
++    ImpellerVulkanPixelWriterCallback writer,
++    void* user_data) {
++#if IMPELLER_ENABLE_VULKAN
++  if (!context || !descriptor || !writer ||
++      GetPeer(context)->GetContext()->GetBackendType() !=
++          impeller::Context::BackendType::kVulkan ||
++      descriptor->size.width <= 0 || descriptor->size.height <= 0 ||
++      descriptor->mip_count != 1) {
++    return nullptr;
++  }
++
++  TextureDescriptor desc;
++  desc.storage_mode = StorageMode::kDevicePrivate;
++  desc.type = TextureType::kTexture2D;
++  desc.format = ToImpellerType(descriptor->pixel_format);
++  desc.size = ToImpellerType(descriptor->size);
++  desc.mip_count = 1u;
++  desc.usage = TextureUsage::kShaderRead;
++  desc.compression_type = CompressionType::kLossless;
++  auto texture = Create<Texture>(*GetPeer(context), desc);
++  if (texture->IsValid() &&
++      TextureVK::Cast(*texture->GetTexture()).SetContentsWithWriter(writer,
++                                                                  user_data)) {
++    return texture.Leak();
++  }
++#endif
++  return nullptr;
+ }
+
+ IMPELLER_EXTERN_C
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+@@ -1336,6 +1336,19 @@
+     void* IMPELLER_NULLABLE contents_on_release_user_data);
+
+ //------------------------------------------------------------------------------
++/// Fills mapped Vulkan staging memory synchronously. Returning false cancels
++/// the upload. The buffer and user_data are borrowed during the callback.
++typedef bool (*ImpellerVulkanPixelWriterCallback)(
++    uint8_t* IMPELLER_NONNULL buffer, size_t length,
++    void* IMPELLER_NULLABLE user_data);
++
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerTexture IMPELLER_NULLABLE
++ImpellerTextureCreateVulkanWithPixelWriterNew(
++    ImpellerContext IMPELLER_NONNULL context,
++    const ImpellerTextureDescriptor* IMPELLER_NONNULL descriptor,
++    ImpellerVulkanPixelWriterCallback IMPELLER_NONNULL writer,
++    void* IMPELLER_NULLABLE user_data);
++
+ /// @brief      Create a texture with an externally created OpenGL texture
+ ///             handle.
+ ///

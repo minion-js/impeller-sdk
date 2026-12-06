@@ -149,7 +149,7 @@ Each zip includes `include/impeller.h`, `include/impeller.hpp`, `lib/libimpeller
 `README.md`, `examples/` and `LICENSE.sdk.md`. Android zips also include `lib/libimpeller.so`.
 On iOS, link the static library for the app's destination and CPU. Both platforms include
 `LICENSE` (Flutter's BSD-3-Clause license), `THIRD_PARTY_LICENSES` (the engine's license list for
-bundled third-party code), `MINION.md` and `interop.patch`. Android libraries retain their debug
+bundled third-party code), `MINION.md`, `interop.patch` and `vulkan-pixel-writer.patch`. Android libraries retain their debug
 symbols. Strip them when packaging an Android app.
 
 ## Building
