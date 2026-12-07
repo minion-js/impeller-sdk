@@ -442,7 +442,21 @@ diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/k
 index f0c4c16..daef7a9 100644
 --- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
 +++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
-@@ -529,7 +529,7 @@ bool KHRSwapchainImplVK::Present(
+@@ -186,6 +186,13 @@
+                      ? surface_caps.minImageCount + 1u
+                      : surface_caps.maxImageCount  // max zero means no limit
+       );
++#if defined(__ANDROID__)
++  // Android can report a deep FIFO for a BLAST-backed window. Keep the
++  // existing extra image on shallower queues, where it can help pacing.
++  if (surface_caps.minImageCount >= 7u) {
++    swapchain_info.minImageCount = surface_caps.minImageCount;
++  }
++#endif
+   swapchain_info.imageArrayLayers = 1u;
+   // Swapchain images are primarily used as color attachments (via resolve) or
+   // input attachments.
+@@ -529,7 +536,7 @@ bool KHRSwapchainImplVK::Present(
        break;
      default:
        VALIDATION_LOG << "Could not present queue: " << vk::to_string(result);
