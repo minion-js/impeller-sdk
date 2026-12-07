@@ -111,6 +111,12 @@ apply_patch() {
     git apply --whitespace=nowarn "$ROOT/patches/live-backdrop.patch"
     git apply --whitespace=nowarn "$ROOT/patches/native-view-sync.patch"
     git apply --whitespace=nowarn "$ROOT/patches/khr-deferred-allocation.patch"
+    # glslang is a separate gclient checkout and survives Flutter's reset above.
+    local glslang=$ENGINE/flutter/third_party/vulkan-deps/glslang/src
+    local spirv_patch=$ROOT/patches/glslang-compact-instructions.patch
+    if ! git -C "$glslang" apply --reverse --check "$spirv_patch" 2>/dev/null; then
+        git -C "$glslang" apply "$spirv_patch"
+    fi
     log "Applied the Minion patches"
 }
 
@@ -189,6 +195,7 @@ package_sdk() {
     cp "$ROOT/patches/live-backdrop.patch" "$extra/live-backdrop.patch"
     cp "$ROOT/patches/native-view-sync.patch" "$extra/native-view-sync.patch"
     cp "$ROOT/patches/khr-deferred-allocation.patch" "$extra/khr-deferred-allocation.patch"
+    cp "$ROOT/patches/glslang-compact-instructions.patch" "$extra/glslang-compact-instructions.patch"
     # Flutter's CI adds LICENSE.sdk.md to the published SDK zips; this is the same pointer.
     cat > "$extra/LICENSE.sdk.md" <<EOF
 # Minion Impeller SDK
@@ -211,7 +218,7 @@ Release: $REVISION-minion.$MINION_RELEASE
 The patched header defines \`IMPELLER_MINION_EXTENSIONS\`. The libraries and headers are
 Flutter engine code under the BSD-3-Clause license in \`LICENSE\`.
 EOF
-    (cd "$extra" && zip -q "$archive" LICENSE LICENSE.sdk.md THIRD_PARTY_LICENSES interop.patch vulkan-pixel-writer.patch canvas-atlas.patch live-backdrop.patch native-view-sync.patch khr-deferred-allocation.patch MINION.md)
+    (cd "$extra" && zip -q "$archive" LICENSE LICENSE.sdk.md THIRD_PARTY_LICENSES interop.patch vulkan-pixel-writer.patch canvas-atlas.patch live-backdrop.patch native-view-sync.patch khr-deferred-allocation.patch glslang-compact-instructions.patch MINION.md)
     rm -rf "$extra"
 
     log "Packaged $archive"
