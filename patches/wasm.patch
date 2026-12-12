@@ -1,0 +1,193 @@
+diff --git a/engine/src/BUILD.gn b/engine/src/BUILD.gn
+index 97d92e17..35a1157c 100644
+--- a/engine/src/BUILD.gn
++++ b/engine/src/BUILD.gn
+@@ -11,6 +11,13 @@ group("default") {
+   }
+ }
+ 
++if (target_os == "wasm") {
++  # Minion: ninja -C <out> impeller_sdk builds the interop SDK zip.
++  group("impeller_sdk") {
++    deps = [ "//flutter/impeller/toolkit/interop:sdk(//build/toolchain/wasm:impeller_sdk)" ]
++  }
++}
++
+ group("dist") {
+   testonly = true
+ 
+diff --git a/engine/src/build/config/compiler/BUILD.gn b/engine/src/build/config/compiler/BUILD.gn
+index ac7e9b5d..05c78ac5 100644
+--- a/engine/src/build/config/compiler/BUILD.gn
++++ b/engine/src/build/config/compiler/BUILD.gn
+@@ -317,6 +317,14 @@ config("compiler") {
+       cflags += [ "-sSHARED_MEMORY=1" ]
+       ldflags += [ "-sSHARED_MEMORY=1" ]
+     }
++    if (wasm_use_pthreads) {
++      cflags += [ "-pthread" ]
++      ldflags += [ "-pthread" ]
++    }
++    if (wasm_longjmp != "") {
++      cflags += [ "-sSUPPORT_LONGJMP=$wasm_longjmp" ]
++      ldflags += [ "-sSUPPORT_LONGJMP=$wasm_longjmp" ]
++    }
+     ldflags += [
+       "-s",
+       "WASM=1",
+diff --git a/engine/src/build/toolchain/wasm.gni b/engine/src/build/toolchain/wasm.gni
+index e2515b7f..4b2e8890 100644
+--- a/engine/src/build/toolchain/wasm.gni
++++ b/engine/src/build/toolchain/wasm.gni
+@@ -13,6 +13,15 @@ declare_args() {
+ 
+   wasm_use_workers = false
+   wasm_shared_memory = false
++
++  # Minion: compile and link with -pthread (atomics, bulk memory and
++  # __EMSCRIPTEN_PTHREADS__). Objects without it cannot link into a module
++  # that uses pthreads.
++  wasm_use_pthreads = false
++
++  # Minion: the setjmp/longjmp model (-sSUPPORT_LONGJMP). "wasm" links into
++  # modules built with -fwasm-exceptions. Empty keeps the Emscripten default.
++  wasm_longjmp = ""
+   wasm_use_dwarf = false
+ }
+ 
+diff --git a/engine/src/build/toolchain/wasm/BUILD.gn b/engine/src/build/toolchain/wasm/BUILD.gn
+index f7718763..3eb3bf02 100644
+--- a/engine/src/build/toolchain/wasm/BUILD.gn
++++ b/engine/src/build/toolchain/wasm/BUILD.gn
+@@ -8,3 +8,17 @@ wasm_toolchain("wasm") {
+   extra_toolchain_args = {
+   }
+ }
++
++# Minion: the Impeller interop SDK, linked into pthread modules. Its own
++# toolchain loads only the targets the SDK needs. In the default toolchain the
++# interop, renderer and playground tests would pull in the Dart runtime.
++wasm_toolchain("impeller_sdk") {
++  extra_toolchain_args = {
++    wasm_use_pthreads = true
++    fml_wasm_icu = true
++    wasm_longjmp = "wasm"
++
++    # Ship wasm objects, not LLVM bitcode that only the same LLVM can link.
++    enable_lto = false
++  }
++}
+diff --git a/engine/src/flutter/common/config.gni b/engine/src/flutter/common/config.gni
+index 318d305b..61384abd 100644
+--- a/engine/src/flutter/common/config.gni
++++ b/engine/src/flutter/common/config.gni
+@@ -11,6 +11,10 @@ if (target_cpu == "arm" || target_cpu == "arm64") {
+ }
+ 
+ declare_args() {
++  # Minion: build fml::icu on wasm too. The Impeller interop SDK loads its
++  # embedded ICU data with it; skwasm uses the browser instead.
++  fml_wasm_icu = false
++
+   # The runtime mode ("debug", "profile", "release", or "jit_release")
+   flutter_runtime_mode = "debug"
+ 
+diff --git a/engine/src/flutter/fml/BUILD.gn b/engine/src/flutter/fml/BUILD.gn
+index 6fa77410..f3731456 100644
+--- a/engine/src/flutter/fml/BUILD.gn
++++ b/engine/src/flutter/fml/BUILD.gn
+@@ -114,7 +114,7 @@ source_set("fml") {
+   ]
+ 
+   deps = [ "//third_party/abseil-cpp/absl/numeric:int128" ]
+-  if (target_os != "wasm") {
++  if (target_os != "wasm" || fml_wasm_icu) {
+     deps += [ "//flutter/third_party/icu" ]
+ 
+     sources += [
+@@ -128,7 +128,7 @@ source_set("fml") {
+     deps += [ "//third_party/abseil-cpp/absl/debugging:symbolize" ]
+   }
+ 
+-  if (target_os != "wasm") {
++  if (target_os != "wasm" || fml_wasm_icu) {
+     configs += [ "//flutter/third_party/icu:icu_config" ]
+   }
+   public_configs = [
+diff --git a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
+index c05fefb5..f92e8c9b 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
++++ b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
+@@ -206,7 +206,9 @@ zip_bundle("sdk") {
+   output = "${zip_out_dir}/impeller_sdk.zip"
+ 
+   deps = [ ":static_library" ]
+-  if (!is_ios) {
++
++  # WebAssembly has no shared libraries; the web runtime links the archive.
++  if (!is_ios && !is_wasm) {
+     deps += [ ":shared_library" ]
+   }
+   if (is_linux || is_mac || is_win) {
+@@ -267,11 +269,13 @@ zip_bundle("sdk") {
+     ]
+   }
+ 
+-  if (is_mac || is_ios || is_linux || is_android || is_qnx) {
++  if (is_mac || is_ios || is_linux || is_android || is_qnx || is_wasm) {
+     files += [
+       {
++        # The wasm SDK builds in its own toolchain, whose objects are under
++        # root_out_dir.
+         source =
+-            "$root_build_dir/obj/flutter/impeller/toolkit/interop/libimpeller.a"
++            "$root_out_dir/obj/flutter/impeller/toolkit/interop/libimpeller.a"
+         destination = "lib/libimpeller.a"
+       },
+     ]
+diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/gles/context_gles.cc b/engine/src/flutter/impeller/toolkit/interop/backend/gles/context_gles.cc
+index cbdfc78c..2d3b29e5 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/backend/gles/context_gles.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/backend/gles/context_gles.cc
+@@ -4,10 +4,18 @@
+ 
+ #include "impeller/toolkit/interop/backend/gles/context_gles.h"
+ 
++#include "flutter/fml/build_config.h"
+ #include "impeller/base/validation.h"
++#include "impeller/renderer/backend/gles/context_gles.h"
++
++#if defined(FML_OS_EMSCRIPTEN)
++// WebGL 2 runs the GLSL ES 3.00 variants, the only ones wasm builds compile.
++#include "impeller/entity/gles3/entity_shaders_gles.h"
++#include "impeller/entity/gles3/framebuffer_blend_shaders_gles.h"
++#else
+ #include "impeller/entity/gles/entity_shaders_gles.h"
+ #include "impeller/entity/gles/framebuffer_blend_shaders_gles.h"
+-#include "impeller/renderer/backend/gles/context_gles.h"
++#endif  // defined(FML_OS_EMSCRIPTEN)
+ 
+ namespace impeller::interop {
+ 
+@@ -20,12 +28,21 @@ ScopedObject<Context> ContextGLES::Create(
+     return {};
+   }
+   std::vector<std::shared_ptr<fml::Mapping>> shader_mappings = {
++#if defined(FML_OS_EMSCRIPTEN)
++      std::make_shared<fml::NonOwnedMapping>(
++          impeller_entity_shaders_gles3_data,
++          impeller_entity_shaders_gles3_length),
++      std::make_shared<fml::NonOwnedMapping>(
++          impeller_framebuffer_blend_shaders_gles3_data,
++          impeller_framebuffer_blend_shaders_gles3_length),
++#else
+       std::make_shared<fml::NonOwnedMapping>(
+           impeller_entity_shaders_gles_data,
+           impeller_entity_shaders_gles_length),
+       std::make_shared<fml::NonOwnedMapping>(
+           impeller_framebuffer_blend_shaders_gles_data,
+           impeller_framebuffer_blend_shaders_gles_length),
++#endif  // defined(FML_OS_EMSCRIPTEN)
+   };
+   auto impeller_context = impeller::ContextGLES::Create(
+       Flags{}, std::move(proc_table), shader_mappings, false);

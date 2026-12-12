@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Minion-patched Impeller interop SDK for Android, iOS and Windows.
+# Builds the Minion-patched Impeller interop SDK for Android, iOS, Windows and the web.
 #
 # Usage: ./build.sh [sync|build|all] [target...]
 #   sync   fetch depot_tools, check out flutter/flutter at $REVISION and run gclient sync
@@ -9,6 +9,8 @@
 # Android: arm64-v8a armeabi-v7a x86_64 (default on Linux).
 # iOS: ios-arm64 ios-simulator-arm64 ios-simulator-x86_64 (default on macOS).
 # Windows: windows-x64 windows-arm64 (default on Windows; run from Git Bash).
+# Web: wasm32 (on Linux or WSL). Name it when syncing too: only then is Emscripten fetched, and
+# a sync for wasm32 alone skips the Android and Fuchsia dependencies.
 #
 # Environment:
 #   IMPELLER_SDK_WORK  checkout and build directory (default: $HOME/impeller-sdk-work)
@@ -139,6 +141,7 @@ FLUTTER_PATCHES=(
     native-view-sync
     khr-deferred-allocation
     external-texture
+    wasm
 )
 
 # Maps an Android ABI to the engine's --android-cpu value.
@@ -164,6 +167,26 @@ fetch_depot_tools() {
         "$WORK/depot_tools"
 }
 
+# Prints the extra gclient variables for the given targets.
+gclient_vars() {
+    local target wasm=false other=false
+    for target in "$@"; do
+        if [[ $target == wasm32 ]]; then
+            wasm=true
+        else
+            other=true
+        fi
+    done
+
+    if [[ $wasm == true ]]; then
+        echo '      "download_emsdk": True,'
+        if [[ $other == false ]]; then
+            echo '      "download_android_deps": False,'
+            echo '      "download_fuchsia_deps": False,'
+        fi
+    fi
+}
+
 checkout_flutter() {
     mkdir -p "$FLUTTER"
     cd "$FLUTTER"
@@ -185,7 +208,7 @@ checkout_flutter() {
     fi
 
     # The flutter checkout itself is unmanaged; gclient only syncs the engine dependencies.
-    cat > .gclient <<'EOF'
+    cat > .gclient <<EOF
 solutions = [
   {
     "name": ".",
@@ -196,6 +219,7 @@ solutions = [
     "custom_vars": {
       "setup_githooks": False,
       "download_esbuild": False,
+$(gclient_vars "$@")
     },
   },
 ]
@@ -206,7 +230,7 @@ sync() {
     mkdir -p "$WORK"
     fetch_depot_tools
     use_depot_tools_python
-    checkout_flutter
+    checkout_flutter "$@"
 
     log "gclient sync"
     cd "$FLUTTER"
@@ -241,6 +265,8 @@ build_target() {
     local platform=ios cpu gn_args
     local target_dir=minion_${target//-/_}
     local archive_target=$target
+    # The SDK target and the toolchain directory of its objects.
+    local sdk_target=flutter/impeller/toolkit/interop:sdk objects_dir=
     case $target in
         ios-arm64)
             cpu=arm64
@@ -260,6 +286,19 @@ build_target() {
             gn_args=(--runtime-mode release)
             if [[ $cpu == arm64 ]]; then
                 gn_args+=(--windows-cpu arm64)
+            fi
+            ;;
+        wasm32)
+            # WebGL 2 (GLES 3) with the checkout's Emscripten. wasm.patch builds the SDK in the
+            # impeller_sdk toolchain, which compiles with -pthread.
+            platform=wasm
+            cpu=wasm
+            gn_args=(--wasm --runtime-mode release)
+            sdk_target=impeller_sdk
+            objects_dir=impeller_sdk/
+            if [[ ! -f $ENGINE/flutter/prebuilts/emsdk/.emscripten ]]; then
+                echo "Emscripten is missing; run ./build.sh sync wasm32 first." >&2
+                exit 1
             fi
             ;;
         *)
@@ -289,7 +328,7 @@ build_target() {
     while IFS= read -r object; do
         patched+=("$object")
     done < <("$ninja" -C "$out_dir" -t targets all |
-        grep -oE '^obj/flutter/impeller/toolkit/interop/interop(_api|_base)?\.[a-z_]+\.o(bj)?\b' |
+        grep -oE "^${objects_dir}obj/flutter/impeller/toolkit/interop/interop(_api|_base)?\.[a-z_]+\.o(bj)?\b" |
         sort -u)
 
     if [[ -n ${patched[0]:-} ]]; then
@@ -298,7 +337,7 @@ build_target() {
     fi
 
     log "Building $target"
-    "$ninja" -C "$out_dir" -j "$JOBS" flutter/impeller/toolkit/interop:sdk
+    "$ninja" -C "$out_dir" -j "$JOBS" "$sdk_target"
 
     package_sdk "$archive_target" "$out_dir/zip_archives/$platform-$cpu/impeller_sdk.zip"
 }
@@ -402,10 +441,10 @@ if [[ $# -gt 0 ]]; then
 fi
 
 case $command in
-    sync) sync ;;
+    sync) sync "$@" ;;
     build) build "$@" ;;
     all)
-        sync
+        sync "$@"
         build "$@"
         ;;
     *)
