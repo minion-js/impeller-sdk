@@ -177,7 +177,7 @@ Each zip includes `include/impeller.h`, `include/impeller.hpp`, `README.md`, `ex
 | --- | --- |
 | Android | `lib/libimpeller.so`, `lib/libimpeller.a` |
 | iOS | `lib/libimpeller.a` (link the one for the app's destination and CPU) |
-| Windows | `lib/impeller.dll`, its import library `lib/impeller.dll.lib`, the static `lib/impeller.lib` and `bin/impellerc.exe` |
+| Windows | `lib/impeller.dll`, its import library `lib/impeller.dll.lib`, the static `lib/impeller.lib` and `bin/impellerc.exe`; ANGLE's `lib/libEGL.dll` and `lib/libGLESv2.dll` with their import libraries and `include/{EGL,GLES2,GLES3,KHR}` headers |
 | wasm32 | `lib/libimpeller.a` |
 
 Every zip also includes `LICENSE` (Flutter's BSD-3-Clause license), `THIRD_PARTY_LICENSES` (the
@@ -187,7 +187,11 @@ with. Android libraries retain their debug symbols. Strip them when packaging an
 The Windows DLL links the C runtime statically and imports only Windows system DLLs
 (`KERNEL32.dll`, `USER32.dll`, `SHLWAPI.dll` and, delay-loaded for crash stack traces,
 `dbghelp.dll`); the caller passes Vulkan's `vkGetInstanceProcAddr` to
-`ImpellerContextCreateVulkanNew`. The wasm32 archive is built with the
+`ImpellerContextCreateVulkanNew`. The Windows DLL also has Impeller's OpenGL ES backend
+(`ImpellerContextCreateOpenGLESNew`) for systems without Vulkan 1.1. Its zip bundles ANGLE from
+the engine checkout, built for Direct3D 11 (WARP when there is no GPU), which provides that
+OpenGL ES; ANGLE's license is `LICENSE.angle`. Its DLLs link the C runtime statically and import
+only Windows system DLLs. The wasm32 archive is built with the
 engine's Emscripten (3.1.70) with `-pthread` and `-sSUPPORT_LONGJMP=wasm`, without C++
 exceptions or LTO, so the archive holds wasm objects rather than LLVM bitcode. It links into
 Emscripten modules built with the same Emscripten version, `-pthread` and `-fwasm-exceptions`, as

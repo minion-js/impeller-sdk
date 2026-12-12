@@ -339,12 +339,39 @@ build_target() {
     log "Building $target"
     "$ninja" -C "$out_dir" -j "$JOBS" "$sdk_target"
 
-    package_sdk "$archive_target" "$out_dir/zip_archives/$platform-$cpu/impeller_sdk.zip"
+    local angle=
+    if [[ $platform == windows ]]; then
+        # ANGLE (D3D11, or WARP without a GPU) for Impeller's OpenGL ES backend on systems without
+        # Vulkan 1.1. The engine checkout builds it for Flutter's own Windows embedder.
+        log "Building ANGLE for $target"
+        "$ninja" -C "$out_dir" -j "$JOBS" libEGL.dll libGLESv2.dll
+        angle=$out_dir
+    fi
+
+    package_sdk "$archive_target" "$out_dir/zip_archives/$platform-$cpu/impeller_sdk.zip" "$angle"
+}
+
+# Adds ANGLE's DLLs, import libraries, headers and license to the SDK files in `extra`. `out_dir`
+# is the engine build that built libEGL.dll and libGLESv2.dll.
+add_angle() {
+    local extra=$1 out_dir=$2
+    local angle=$ENGINE/flutter/third_party/angle
+    local library header
+
+    mkdir -p "$extra/lib" "$extra/include"
+    for library in libEGL libGLESv2; do
+        cp "$out_dir/$library.dll" "$out_dir/$library.dll.lib" "$extra/lib/"
+    done
+    for header in EGL GLES2 GLES3 KHR; do
+        cp -R "$angle/include/$header" "$extra/include/"
+    done
+    cp "$angle/LICENSE" "$extra/LICENSE.angle"
 }
 
 package_sdk() {
     local target=$1
     local source=$2
+    local angle=${3:-}
     local archive=$OUT/impeller-sdk-$target.zip
     local extra patch
 
@@ -353,6 +380,9 @@ package_sdk() {
     extra=$(mktemp -d)
     cp "$ENGINE/flutter/LICENSE" "$extra/LICENSE"
     cp "$ENGINE/flutter/sky/packages/sky_engine/LICENSE" "$extra/THIRD_PARTY_LICENSES"
+    if [[ -n $angle ]]; then
+        add_angle "$extra" "$angle"
+    fi
     for patch in "${FLUTTER_PATCHES[@]}" glslang-compact-instructions; do
         cp "$ROOT/patches/$patch.patch" "$extra/$patch.patch"
     done
@@ -387,7 +417,11 @@ import sys
 import zipfile
 
 source, archive, extra = sys.argv[1:]
-added = sorted(os.listdir(extra))
+added = sorted(
+    os.path.relpath(os.path.join(directory, name), extra).replace(os.sep, "/")
+    for directory, _, names in os.walk(extra)
+    for name in names
+)
 with zipfile.ZipFile(source) as engine, \
         zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
     for info in engine.infolist():
