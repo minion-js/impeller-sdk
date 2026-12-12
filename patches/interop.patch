@@ -923,10 +923,10 @@ index 9140dd2..f752cce 100644
  
  #endif  // FLUTTER_IMPELLER_TOOLKIT_INTEROP_FORMATS_H_
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-index 601df5c..2a9bd72 100644
+index 601df5c..5a3048b 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-@@ -10,6 +10,19 @@
+@@ -10,9 +10,20 @@
  
  #include "flutter/fml/mapping.h"
  #include "impeller/base/validation.h"
@@ -944,8 +944,20 @@ index 601df5c..2a9bd72 100644
 +#include "impeller/compiler/runtime_stage_data.h"
 +#endif
  #include "impeller/geometry/scalar.h"
- #include "impeller/renderer/backend/gles/context_gles.h"
- #include "impeller/renderer/backend/gles/texture_gles.h"
+-#include "impeller/renderer/backend/gles/context_gles.h"
+-#include "impeller/renderer/backend/gles/texture_gles.h"
+ #include "impeller/renderer/context.h"
+ #include "impeller/toolkit/interop/color_filter.h"
+ #include "impeller/toolkit/interop/color_source.h"
+@@ -36,6 +47,8 @@
+ #include "impeller/toolkit/interop/typography_context.h"
+
+ #if IMPELLER_ENABLE_OPENGLES
++#include "impeller/renderer/backend/gles/context_gles.h"
++#include "impeller/renderer/backend/gles/texture_gles.h"
+ #include "impeller/toolkit/interop/backend/gles/context_gles.h"
+ #include "impeller/toolkit/interop/backend/gles/surface_gles.h"
+ #endif  // IMPELLER_ENABLE_OPENGLES
 @@ -46,11 +59,53 @@
  #endif  // IMPELLER_ENABLE_METAL
  
@@ -1141,7 +1153,45 @@ index 601df5c..2a9bd72 100644
  }
  
  IMPELLER_EXTERN_C ImpellerDisplayListBuilder
-@@ -728,6 +856,15 @@ void ImpellerDisplayListBuilderDrawDisplayList(
+@@ -643,6 +771,7 @@ ImpellerTexture ImpellerTextureCreateWithOpenGLTextureHandleNew(
+     ImpellerContext context,
+     const ImpellerTextureDescriptor* descriptor,
+     uint64_t external_gl_handle) {
++#if IMPELLER_ENABLE_OPENGLES
+   auto impeller_context = GetPeer(context)->GetContext();
+   if (impeller_context->GetBackendType() !=
+       impeller::Context::BackendType::kOpenGLES) {
+@@ -675,6 +804,10 @@ ImpellerTexture ImpellerTextureCreateWithOpenGLTextureHandleNew(
+   return Create<Texture>(impeller::Context::BackendType::kOpenGLES,
+                          std::move(texture))
+       .Leak();
++#else   // IMPELLER_ENABLE_OPENGLES
++  VALIDATION_LOG << "OpenGL unavailable.";
++  return nullptr;
++#endif  // IMPELLER_ENABLE_OPENGLES
+ }
+
+ IMPELLER_EXTERN_C
+@@ -689,6 +822,7 @@ void ImpellerTextureRelease(ImpellerTexture texture) {
+
+ IMPELLER_EXTERN_C
+ uint64_t ImpellerTextureGetOpenGLHandle(ImpellerTexture texture) {
++#if IMPELLER_ENABLE_OPENGLES
+   auto interop_texture = GetPeer(texture);
+   if (interop_texture->GetBackendType() !=
+       impeller::Context::BackendType::kOpenGLES) {
+@@ -698,6 +832,10 @@ uint64_t ImpellerTextureGetOpenGLHandle(ImpellerTexture texture) {
+   return TextureGLES::Cast(*interop_texture->GetTexture())
+       .GetGLHandle()
+       .value_or(0u);
++#else   // IMPELLER_ENABLE_OPENGLES
++  VALIDATION_LOG << "OpenGL unavailable.";
++  return 0u;
++#endif  // IMPELLER_ENABLE_OPENGLES
+ }
+
+ IMPELLER_EXTERN_C
+@@ -728,6 +866,15 @@ void ImpellerDisplayListBuilderDrawDisplayList(
    GetPeer(builder)->DrawDisplayList(*GetPeer(display_list), opacity);
  }
  
@@ -1157,7 +1207,7 @@ index 601df5c..2a9bd72 100644
  IMPELLER_EXTERN_C
  ImpellerSurface ImpellerSurfaceCreateWrappedFBONew(ImpellerContext context,
                                                     uint64_t fbo,
-@@ -780,6 +917,46 @@ bool ImpellerSurfaceDrawDisplayList(ImpellerSurface surface,
+@@ -780,6 +927,46 @@ bool ImpellerSurfaceDrawDisplayList(ImpellerSurface surface,
    return GetPeer(surface)->DrawDisplayList(*GetPeer(display_list));
  }
  
@@ -1204,7 +1254,7 @@ index 601df5c..2a9bd72 100644
  IMPELLER_EXTERN_C
  bool ImpellerSurfacePresent(ImpellerSurface surface) {
    return GetPeer(surface)->Present();
-@@ -1231,6 +1408,64 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle paragraph_style,
+@@ -1231,6 +1418,64 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle paragraph_style,
    GetPeer(paragraph_style)->SetEllipsis(ReadString(ellipsis));
  }
  
@@ -1269,7 +1319,7 @@ index 601df5c..2a9bd72 100644
  IMPELLER_EXTERN_C
  void ImpellerDisplayListBuilderDrawParagraph(ImpellerDisplayListBuilder builder,
                                               ImpellerParagraph paragraph,
-@@ -1310,6 +1545,13 @@ ImpellerParagraph ImpellerParagraphBuilderBuildParagraphNew(
+@@ -1310,6 +1555,13 @@ ImpellerParagraph ImpellerParagraphBuilderBuildParagraphNew(
    return GetPeer(paragraph_builder)->Build(width).Leak();
  }
  
@@ -1283,7 +1333,7 @@ index 601df5c..2a9bd72 100644
  IMPELLER_EXTERN_C
  void ImpellerParagraphRetain(ImpellerParagraph paragraph) {
    ObjectBase::SafeRetain(paragraph);
-@@ -1367,6 +1609,37 @@ void ImpellerParagraphGetWordBoundary(ImpellerParagraph paragraph,
+@@ -1367,6 +1619,37 @@ void ImpellerParagraphGetWordBoundary(ImpellerParagraph paragraph,
    *out_range = GetPeer(paragraph)->GetWordBoundary(code_unit_index);
  }
  
@@ -1321,7 +1371,7 @@ index 601df5c..2a9bd72 100644
  IMPELLER_EXTERN_C
  ImpellerTypographyContext ImpellerTypographyContextNew() {
    auto context = Create<TypographyContext>();
-@@ -1592,6 +1865,238 @@ ImpellerFragmentProgram ImpellerFragmentProgramNew(
+@@ -1592,6 +1875,238 @@ ImpellerFragmentProgram ImpellerFragmentProgramNew(
    return program.Leak();
  }
  
