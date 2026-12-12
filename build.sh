@@ -138,6 +138,7 @@ FLUTTER_PATCHES=(
     live-backdrop
     native-view-sync
     khr-deferred-allocation
+    external-texture
 )
 
 # Maps an Android ABI to the engine's --android-cpu value.
