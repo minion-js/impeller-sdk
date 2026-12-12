@@ -1,0 +1,15 @@
+diff --git a/engine/src/build/toolchain/win/setup_toolchain.py b/engine/src/build/toolchain/win/setup_toolchain.py
+index 521c243..0ebae8f 100644
+--- a/engine/src/build/toolchain/win/setup_toolchain.py
++++ b/engine/src/build/toolchain/win/setup_toolchain.py
+@@ -22,7 +22,9 @@ sys.path.append(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
+ import gn_helpers
+ 
+ SCRIPT_DIR = os.path.dirname(__file__)
+-SDK_VERSION = '10.0.22621.0'
++# Minion: WINDOWS_SDK_VERSION selects another installed SDK when the pinned one
++# is missing.
++SDK_VERSION = os.environ.get('WINDOWS_SDK_VERSION') or '10.0.22621.0'
+ 
+ 
+ def _ExtractImportantEnvironment(output_of_set):

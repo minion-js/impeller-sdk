@@ -17,13 +17,25 @@
 
 set -euo pipefail
 
+case $(uname -s) in
+    MINGW* | MSYS* | CYGWIN*) HOST_OS=windows ;;
+    Darwin) HOST_OS=macos ;;
+    *) HOST_OS=linux ;;
+esac
+
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REVISION=$(tr -d '[:space:]' < "$ROOT/REVISION")
 MINION_RELEASE=${MINION_RELEASE:-$(tr -d '[:space:]' < "$ROOT/RELEASE")}
 WORK=${IMPELLER_SDK_WORK:-$HOME/impeller-sdk-work}
 OUT=${IMPELLER_SDK_OUT:-$ROOT/out}
 JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
-PATCH=$ROOT/patches/interop.patch
+
+if [[ $HOST_OS == windows ]]; then
+    # D:/... would split PATH at the drive colon.
+    WORK=$(cygpath -u "$WORK")
+    OUT=$(cygpath -u "$OUT")
+fi
+
 FLUTTER=$WORK/flutter
 ENGINE=$FLUTTER/engine/src
 
@@ -31,9 +43,101 @@ export PATH=$WORK/depot_tools:$PATH
 export DEPOT_TOOLS_METRICS=0
 export GCLIENT_SUPPRESS_GIT_VERSION_WARNING=1
 
+if [[ $HOST_OS == windows ]]; then
+    # Build with the installed Visual Studio and Windows SDK instead of Google's toolchain package.
+    export DEPOT_TOOLS_WIN_TOOLCHAIN=0
+    # The engine checkout has paths beyond MAX_PATH, and the patches expect LF sources while Git
+    # for Windows defaults to CRLF (core.autocrlf=true, and core.eol=native for text=auto files).
+    # Apply these settings to every git call that this script and gclient make, without changing
+    # the user's global git configuration.
+    git_config_index=${GIT_CONFIG_COUNT:-0}
+    for git_setting in core.longpaths=true core.autocrlf=false core.eol=lf; do
+        export "GIT_CONFIG_KEY_$git_config_index=${git_setting%%=*}"
+        export "GIT_CONFIG_VALUE_$git_config_index=${git_setting#*=}"
+        git_config_index=$((git_config_index + 1))
+    done
+    export GIT_CONFIG_COUNT=$git_config_index
+fi
+
 log() {
     printf '\n[%s] %s\n' "$(date +%T)" "$*"
 }
+
+# Points the engine's build/vs_toolchain.py at the newest Visual Studio with the x64 C++ tools.
+# Without an override it only looks for the Enterprise, Professional and Community editions in
+# their default folders, which misses Build Tools.
+use_visual_studio() {
+    if [[ $HOST_OS != windows || -n ${GYP_MSVS_VERSION:-} ]]; then
+        return
+    fi
+
+    local vswhere path version
+    vswhere="$(cygpath -F 42)/Microsoft Visual Studio/Installer/vswhere.exe"
+    local query=(-latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64)
+    path=$("$vswhere" "${query[@]}" -property installationPath | tr -d '\r')
+    version=$("$vswhere" "${query[@]}" -property installationVersion | tr -d '\r')
+
+    case ${version%%.*} in
+        17) version=2022 ;;
+        18) version=2026 ;;
+        *)
+            echo "Visual Studio 2022 or 2026 with the C++ x64 build tools is required." >&2
+            exit 1
+            ;;
+    esac
+
+    export GYP_MSVS_VERSION=$version
+    export "vs${version}_install=$path"
+}
+
+# The engine pins Windows SDK 10.0.22621.0. windows-toolchain.patch reads WINDOWS_SDK_VERSION,
+# which selects the newest installed SDK when the pinned one is missing.
+use_windows_sdk() {
+    if [[ $HOST_OS != windows || -n ${WINDOWS_SDK_VERSION:-} ]]; then
+        return
+    fi
+
+    local include
+    include="$(cygpath -F 42)/Windows Kits/10/Include"
+    if [[ ! -d $include/10.0.22621.0/um ]]; then
+        WINDOWS_SDK_VERSION=$(find "$include" -mindepth 1 -maxdepth 1 -name '10.0.*' -printf '%f\n' |
+            sort -t . -k 3,3n | tail -n 1)
+        export WINDOWS_SDK_VERSION
+    fi
+}
+
+use_visual_studio
+use_windows_sdk
+
+# Puts depot_tools' bundled Python first on PATH. On Windows, python3 is otherwise often the
+# Microsoft Store stub, and the engine's gn script and build actions need Python 3.
+use_depot_tools_python() {
+    if [[ $HOST_OS != windows ]]; then
+        return
+    fi
+
+    local reldir=$WORK/depot_tools/python3_bin_reldir.txt
+    if [[ ! -f $reldir ]]; then
+        log "Bootstrapping depot_tools"
+        cmd //c "$(cygpath -w "$WORK/depot_tools/bootstrap/win_tools.bat")"
+    fi
+
+    local bin
+    bin=$(tr -d '\r\n' < "$reldir")
+    PATH=$WORK/depot_tools/${bin//\\//}:$PATH
+}
+
+# Patches for the flutter checkout, in the order they are applied. glslang-compact-instructions.patch
+# applies to the separate glslang checkout. Every SDK zip includes all of them.
+FLUTTER_PATCHES=(
+    windows-toolchain
+    interop
+    vulkan-pixel-writer
+    canvas-atlas
+    live-backdrop
+    native-view-sync
+    khr-deferred-allocation
+)
 
 # Maps an Android ABI to the engine's --android-cpu value.
 android_cpu() {
@@ -66,6 +170,11 @@ checkout_flutter() {
         git init -q
         git remote add origin https://github.com/flutter/flutter.git
     fi
+    if [[ $HOST_OS == windows ]]; then
+        git config core.longpaths true
+        git config core.autocrlf false
+        git config core.eol lf
+    fi
 
     if [[ $(git rev-parse -q --verify HEAD || true) != "$REVISION" ]]; then
         log "Fetching flutter/flutter@$REVISION"
@@ -94,6 +203,7 @@ EOF
 sync() {
     mkdir -p "$WORK"
     fetch_depot_tools
+    use_depot_tools_python
     checkout_flutter
 
     log "gclient sync"
@@ -101,16 +211,20 @@ sync() {
     gclient sync --no-history --shallow --force --reset -j "$JOBS"
 }
 
-# Restores the pristine sources of the pinned revision, then applies the Minion patch.
+# Restores the pristine sources of the pinned revision, then applies the Minion patches.
 apply_patch() {
+    local patch path
     cd "$FLUTTER"
     git reset -q --hard "$REVISION"
-    git apply --whitespace=nowarn "$PATCH"
-    git apply --whitespace=nowarn "$ROOT/patches/vulkan-pixel-writer.patch"
-    git apply --whitespace=nowarn "$ROOT/patches/canvas-atlas.patch"
-    git apply --whitespace=nowarn "$ROOT/patches/live-backdrop.patch"
-    git apply --whitespace=nowarn "$ROOT/patches/native-view-sync.patch"
-    git apply --whitespace=nowarn "$ROOT/patches/khr-deferred-allocation.patch"
+    for patch in "${FLUTTER_PATCHES[@]}"; do
+        # The reset keeps the files that an earlier run's patches created.
+        git apply --summary "$ROOT/patches/$patch.patch" |
+            sed -n 's/^ create mode [0-7]* //p' |
+            while IFS= read -r path; do
+                rm -f -- "$path"
+            done
+        git apply --whitespace=nowarn "$ROOT/patches/$patch.patch"
+    done
     # glslang is a separate gclient checkout and survives Flutter's reset above.
     local glslang=$ENGINE/flutter/third_party/vulkan-deps/glslang/src
     local spirv_patch=$ROOT/patches/glslang-compact-instructions.patch
@@ -181,21 +295,16 @@ package_sdk() {
     local target=$1
     local source=$2
     local archive=$OUT/impeller-sdk-$target.zip
-    local extra
+    local extra patch
 
     mkdir -p "$OUT"
-    cp "$source" "$archive"
 
     extra=$(mktemp -d)
     cp "$ENGINE/flutter/LICENSE" "$extra/LICENSE"
     cp "$ENGINE/flutter/sky/packages/sky_engine/LICENSE" "$extra/THIRD_PARTY_LICENSES"
-    cp "$PATCH" "$extra/interop.patch"
-    cp "$ROOT/patches/vulkan-pixel-writer.patch" "$extra/vulkan-pixel-writer.patch"
-    cp "$ROOT/patches/canvas-atlas.patch" "$extra/canvas-atlas.patch"
-    cp "$ROOT/patches/live-backdrop.patch" "$extra/live-backdrop.patch"
-    cp "$ROOT/patches/native-view-sync.patch" "$extra/native-view-sync.patch"
-    cp "$ROOT/patches/khr-deferred-allocation.patch" "$extra/khr-deferred-allocation.patch"
-    cp "$ROOT/patches/glslang-compact-instructions.patch" "$extra/glslang-compact-instructions.patch"
+    for patch in "${FLUTTER_PATCHES[@]}" glslang-compact-instructions; do
+        cp "$ROOT/patches/$patch.patch" "$extra/$patch.patch"
+    done
     # Flutter's CI adds LICENSE.sdk.md to the published SDK zips; this is the same pointer.
     cat > "$extra/LICENSE.sdk.md" <<EOF
 # Minion Impeller SDK
@@ -218,7 +327,25 @@ Release: $REVISION-minion.$MINION_RELEASE
 The patched header defines \`IMPELLER_MINION_EXTENSIONS\`. The libraries and headers are
 Flutter engine code under the BSD-3-Clause license in \`LICENSE\`.
 EOF
-    (cd "$extra" && zip -q "$archive" LICENSE LICENSE.sdk.md THIRD_PARTY_LICENSES interop.patch vulkan-pixel-writer.patch canvas-atlas.patch live-backdrop.patch native-view-sync.patch khr-deferred-allocation.patch glslang-compact-instructions.patch MINION.md)
+    # Copies the engine's zip and adds the files above, replacing its LICENSE.sdk.md. zip is not
+    # installed everywhere (Git Bash on Windows), Python is.
+    python3 - "$source" "$archive" "$extra" <<'EOF'
+import os
+import shutil
+import sys
+import zipfile
+
+source, archive, extra = sys.argv[1:]
+added = sorted(os.listdir(extra))
+with zipfile.ZipFile(source) as engine, \
+        zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+    for info in engine.infolist():
+        if info.filename not in added:
+            with engine.open(info) as reader, bundle.open(info, "w") as writer:
+                shutil.copyfileobj(reader, writer, 1 << 20)
+    for name in added:
+        bundle.write(os.path.join(extra, name), name)
+EOF
     rm -rf "$extra"
 
     log "Packaged $archive"
@@ -226,7 +353,12 @@ EOF
 
 write_checksums() {
     cd "$OUT"
-    shasum -a 256 impeller-sdk-*.zip > SHA256SUMS
+    # Git Bash marks binary mode with "*"; the release lists "<hash>  <file>".
+    if command -v shasum > /dev/null; then
+        shasum -a 256 impeller-sdk-*.zip
+    else
+        sha256sum impeller-sdk-*.zip
+    fi | sed 's/ \*/  /' > SHA256SUMS
     log "Checksums ($OUT/SHA256SUMS)"
     cat SHA256SUMS
 }
@@ -234,13 +366,13 @@ write_checksums() {
 build() {
     local target
     if [[ $# -eq 0 ]]; then
-        if [[ $(uname -s) == Darwin ]]; then
-            set -- ios-arm64 ios-simulator-arm64 ios-simulator-x86_64
-        else
-            set -- arm64-v8a armeabi-v7a x86_64
-        fi
+        case $HOST_OS in
+            macos) set -- ios-arm64 ios-simulator-arm64 ios-simulator-x86_64 ;;
+            *) set -- arm64-v8a armeabi-v7a x86_64 ;;
+        esac
     fi
 
+    use_depot_tools_python
     apply_patch
 
     for target in "$@"; do
@@ -264,7 +396,7 @@ case $command in
         build "$@"
         ;;
     *)
-        sed -n '2,16p' "$0"
+        sed -n '2,/^$/p' "$0"
         exit 1
         ;;
 esac
