@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Minion-patched Impeller interop SDK for Android and iOS.
+# Builds the Minion-patched Impeller interop SDK for Android, iOS and Windows.
 #
 # Usage: ./build.sh [sync|build|all] [target...]
 #   sync   fetch depot_tools, check out flutter/flutter at $REVISION and run gclient sync
@@ -8,6 +8,7 @@
 #
 # Android: arm64-v8a armeabi-v7a x86_64 (default on Linux).
 # iOS: ios-arm64 ios-simulator-arm64 ios-simulator-x86_64 (default on macOS).
+# Windows: windows-x64 windows-arm64 (default on Windows; run from Git Bash).
 #
 # Environment:
 #   IMPELLER_SDK_WORK  checkout and build directory (default: $HOME/impeller-sdk-work)
@@ -251,6 +252,15 @@ build_target() {
             fi
             gn_args=(--ios --simulator --simulator-cpu "$cpu")
             ;;
+        windows-x64|windows-arm64)
+            # Flutter's windows_host_engine and windows_arm_host_engine release builders.
+            platform=windows
+            cpu=${target#windows-}
+            gn_args=(--runtime-mode release)
+            if [[ $cpu == arm64 ]]; then
+                gn_args+=(--windows-cpu arm64)
+            fi
+            ;;
         *)
             platform=android
             cpu=$(android_cpu "$target")
@@ -274,10 +284,11 @@ build_target() {
 
     # Compile the interop library sources first so a broken patch fails before the long build.
     # The examples in the same directory are not part of the SDK and need desktop GL headers.
+    # Objects end in .o, or .obj on Windows.
     while IFS= read -r object; do
         patched+=("$object")
     done < <("$ninja" -C "$out_dir" -t targets all |
-        grep -oE '^obj/flutter/impeller/toolkit/interop/interop(_api|_base)?\.[a-z_]+\.o' |
+        grep -oE '^obj/flutter/impeller/toolkit/interop/interop(_api|_base)?\.[a-z_]+\.o(bj)?\b' |
         sort -u)
 
     if [[ -n ${patched[0]:-} ]]; then
@@ -368,6 +379,7 @@ build() {
     if [[ $# -eq 0 ]]; then
         case $HOST_OS in
             macos) set -- ios-arm64 ios-simulator-arm64 ios-simulator-x86_64 ;;
+            windows) set -- windows-x64 windows-arm64 ;;
             *) set -- arm64-v8a armeabi-v7a x86_64 ;;
         esac
     fi
