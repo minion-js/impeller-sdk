@@ -184,8 +184,10 @@ Every zip also includes `LICENSE` (Flutter's BSD-3-Clause license), `THIRD_PARTY
 engine's license list for bundled third-party code), `MINION.md` and the patches it was built
 with. Android libraries retain their debug symbols. Strip them when packaging an Android app.
 
-The Windows DLL links the C runtime statically and imports only `KERNEL32.dll`; the caller
-passes Vulkan's `vkGetInstanceProcAddr` to `ImpellerContextCreateVulkanNew`. The wasm32 archive is built with the
+The Windows DLL links the C runtime statically and imports only Windows system DLLs
+(`KERNEL32.dll`, `USER32.dll`, `SHLWAPI.dll` and, delay-loaded for crash stack traces,
+`dbghelp.dll`); the caller passes Vulkan's `vkGetInstanceProcAddr` to
+`ImpellerContextCreateVulkanNew`. The wasm32 archive is built with the
 engine's Emscripten (3.1.70) with `-pthread` and `-sSUPPORT_LONGJMP=wasm`, without C++
 exceptions or LTO, so the archive holds wasm objects rather than LLVM bitcode. It links into
 Emscripten modules built with the same Emscripten version, `-pthread` and `-fwasm-exceptions`, as
