@@ -142,6 +142,7 @@ FLUTTER_PATCHES=(
     khr-deferred-allocation
     external-texture
     wasm
+    desktop-memory
 )
 
 # Maps an Android ABI to the engine's --android-cpu value.

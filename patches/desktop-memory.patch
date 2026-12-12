@@ -1,0 +1,366 @@
+--- a/engine/src/flutter/impeller/entity/contents/content_context.cc
++++ b/engine/src/flutter/impeller/entity/contents/content_context.cc
+@@ -126,9 +126,12 @@
+     GenericVariants::SetDefault(pipeline_library, options, std::move(pipeline));
+   }
+ 
++  /// With `eager` false, only the default's descriptor is recorded and
++  /// `GetDefault` builds the pipeline the first time a draw needs it.
+   void CreateDefault(const Context& context,
+                      const ContentContextOptions& options,
+-                     const std::vector<Scalar>& constants = {}) {
++                     const std::vector<Scalar>& constants = {},
++                     bool eager = true) {
+     std::optional<PipelineDescriptor> desc =
+         PipelineHandleT::Builder::MakeDefaultPipelineDescriptor(context,
+                                                                 constants);
+@@ -138,6 +141,10 @@
+     }
+     options.ApplyToPipelineDescriptor(*desc);
+     desc_ = desc;
++    if (!eager) {
++      default_options_ = options;
++      return;
++    }
+     SetDefault(*context.GetPipelineLibrary(), options,
+                std::make_unique<PipelineHandleT>(context, desc_,
+                                                  /*async=*/true));
+@@ -531,6 +538,15 @@
+ ContentContext::CreateDefaultPipelines(const Context& context) {
+   auto pipelines = std::make_unique<Pipelines>();
+ 
++#if defined(FML_OS_WIN)
++  // On Windows, only the pipelines nearly every scene draws with are built up
++  // front; the rest are built the first time a scene draws with them. Each
++  // pipeline the driver compiles holds memory for the life of the process.
++  constexpr bool kEagerDefaults = false;
++#else
++  constexpr bool kEagerDefaults = true;
++#endif
++
+   // A warmed variant is only used if its options match, field for field, the
+   // options that the contents using it draw with. Those always start from
+   // `OptionsFromPass`, which compares depth with `kGreaterEqual`, and the
+@@ -616,50 +632,50 @@
+     }
+ 
+     if (context.GetCapabilities()->SupportsSSBO()) {
+-      pipelines->linear_gradient_ssbo_fill.CreateDefault(context,
+-                                                         options_trianglestrip);
+-      pipelines->radial_gradient_ssbo_fill.CreateDefault(context,
+-                                                         options_trianglestrip);
++      pipelines->linear_gradient_ssbo_fill.CreateDefault(
++          context, options_trianglestrip, {}, kEagerDefaults);
++      pipelines->radial_gradient_ssbo_fill.CreateDefault(
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->conical_gradient_ssbo_fill.CreateDefault(
+-          context, options_trianglestrip, {3.0});
++          context, options_trianglestrip, {3.0}, kEagerDefaults);
+       pipelines->conical_gradient_ssbo_fill_radial.CreateDefault(
+-          context, options_trianglestrip, {1.0});
++          context, options_trianglestrip, {1.0}, kEagerDefaults);
+       pipelines->conical_gradient_ssbo_fill_strip.CreateDefault(
+-          context, options_trianglestrip, {2.0});
++          context, options_trianglestrip, {2.0}, kEagerDefaults);
+       pipelines->conical_gradient_ssbo_fill_strip_and_radial.CreateDefault(
+-          context, options_trianglestrip, {0.0});
+-      pipelines->sweep_gradient_ssbo_fill.CreateDefault(context,
+-                                                        options_trianglestrip);
++          context, options_trianglestrip, {0.0}, kEagerDefaults);
++      pipelines->sweep_gradient_ssbo_fill.CreateDefault(
++          context, options_trianglestrip, {}, kEagerDefaults);
+     } else {
+       pipelines->linear_gradient_uniform_fill.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->radial_gradient_uniform_fill.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->conical_gradient_uniform_fill.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->conical_gradient_uniform_fill_radial.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->conical_gradient_uniform_fill_strip.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->conical_gradient_uniform_fill_strip_and_radial.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->sweep_gradient_uniform_fill.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+ 
+-      pipelines->linear_gradient_fill.CreateDefault(context,
+-                                                    options_trianglestrip);
+-      pipelines->radial_gradient_fill.CreateDefault(context,
+-                                                    options_trianglestrip);
+-      pipelines->conical_gradient_fill.CreateDefault(context,
+-                                                     options_trianglestrip);
++      pipelines->linear_gradient_fill.CreateDefault(
++          context, options_trianglestrip, {}, kEagerDefaults);
++      pipelines->radial_gradient_fill.CreateDefault(
++          context, options_trianglestrip, {}, kEagerDefaults);
++      pipelines->conical_gradient_fill.CreateDefault(
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->conical_gradient_fill_radial.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->conical_gradient_fill_strip.CreateDefault(
+-          context, options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
+       pipelines->conical_gradient_fill_strip_and_radial.CreateDefault(
+-          context, options_trianglestrip);
+-      pipelines->sweep_gradient_fill.CreateDefault(context,
+-                                                   options_trianglestrip);
++          context, options_trianglestrip, {}, kEagerDefaults);
++      pipelines->sweep_gradient_fill.CreateDefault(
++          context, options_trianglestrip, {}, kEagerDefaults);
+     }
+ 
+     /// Setup default clip pipeline.
+@@ -694,23 +710,26 @@
+         *context.GetPipelineLibrary(), clip_options,
+         std::make_unique<ClipPipeline>(context, clip_pipeline_descriptor));
+     pipelines->texture_downsample.CreateDefault(
+-        context, options_no_msaa_no_depth_stencil);
++        context, options_no_msaa_no_depth_stencil, {}, kEagerDefaults);
+     pipelines->texture_downsample_bounded.CreateDefault(
+-        context, options_no_msaa_no_depth_stencil);
++        context, options_no_msaa_no_depth_stencil, {}, kEagerDefaults);
+     pipelines->rrect_blur.CreateDefault(context, options_trianglestrip);
+-    pipelines->rsuperellipse_blur.CreateDefault(context, options_trianglestrip);
++    pipelines->rsuperellipse_blur.CreateDefault(context, options_trianglestrip,
++                                                {}, kEagerDefaults);
+     pipelines->texture_strict_src.CreateDefault(context, options_trianglestrip);
+     pipelines->tiled_texture.CreateDefault(context, options_trianglestrip,
+                                            {supports_decal});
+-    pipelines->gaussian_blur.CreateDefault(
+-        context, options_no_msaa_no_depth_stencil, {supports_decal});
+-    pipelines->color_matrix_color_filter.CreateDefault(context,
+-                                                       options_trianglestrip);
+-    pipelines->shadow_vertices_.CreateDefault(context, options_triangle);
++    pipelines->gaussian_blur.CreateDefault(context,
++                                           options_no_msaa_no_depth_stencil,
++                                           {supports_decal}, kEagerDefaults);
++    pipelines->color_matrix_color_filter.CreateDefault(
++        context, options_trianglestrip, {}, kEagerDefaults);
++    pipelines->shadow_vertices_.CreateDefault(context, options_triangle, {},
++                                              kEagerDefaults);
+     pipelines->vertices_uber_1_.CreateDefault(context, options_triangle,
+-                                              {supports_decal});
++                                              {supports_decal}, kEagerDefaults);
+     pipelines->vertices_uber_2_.CreateDefault(context, options_triangle,
+-                                              {supports_decal});
++                                              {supports_decal}, kEagerDefaults);
+     // Every porter-duff blend mode draws with this one pipeline. The blend
+     // mode is selected with uniforms, see `SetPorterDuffCoefficients`.
+     pipelines->porter_duff_blend.CreateDefault(context, options_trianglestrip,
+@@ -720,120 +739,152 @@
+   if (context.GetCapabilities()->SupportsFramebufferFetch()) {
+     pipelines->framebuffer_blend_color.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kColor), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kColor), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_colorburn.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kColorBurn), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kColorBurn), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_colordodge.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kColorDodge), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kColorDodge), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_darken.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kDarken), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kDarken), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_difference.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kDifference), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kDifference), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_exclusion.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kExclusion), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kExclusion), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_hardlight.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kHardLight), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kHardLight), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_hue.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kHue), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kHue), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_lighten.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kLighten), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kLighten), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_luminosity.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kLuminosity), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kLuminosity), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_multiply.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kMultiply), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kMultiply), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_overlay.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kOverlay), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kOverlay), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_saturation.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kSaturation), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kSaturation), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_screen.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kScreen), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kScreen), supports_decal},
++        kEagerDefaults);
+     pipelines->framebuffer_blend_softlight.CreateDefault(
+         context, options_framebuffer_blend,
+-        {static_cast<Scalar>(BlendSelectValues::kSoftLight), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kSoftLight), supports_decal},
++        kEagerDefaults);
+   } else {
+     pipelines->blend_color.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kColor), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kColor), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_colorburn.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kColorBurn), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kColorBurn), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_colordodge.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kColorDodge), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kColorDodge), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_darken.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kDarken), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kDarken), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_difference.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kDifference), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kDifference), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_exclusion.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kExclusion), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kExclusion), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_hardlight.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kHardLight), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kHardLight), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_hue.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kHue), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kHue), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_lighten.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kLighten), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kLighten), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_luminosity.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kLuminosity), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kLuminosity), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_multiply.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kMultiply), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kMultiply), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_overlay.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kOverlay), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kOverlay), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_saturation.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kSaturation), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kSaturation), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_screen.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kScreen), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kScreen), supports_decal},
++        kEagerDefaults);
+     pipelines->blend_softlight.CreateDefault(
+         context, options_trianglestrip,
+-        {static_cast<Scalar>(BlendSelectValues::kSoftLight), supports_decal});
++        {static_cast<Scalar>(BlendSelectValues::kSoftLight), supports_decal},
++        kEagerDefaults);
+   }
+ 
+   // Morphology filters only draw into a subpass without MSAA or depth/stencil.
+   pipelines->morphology_filter.CreateDefault(
+-      context, options_no_msaa_no_depth_stencil_src, {supports_decal});
+-  pipelines->linear_to_srgb_filter.CreateDefault(context,
+-                                                 options_trianglestrip);
+-  pipelines->srgb_to_linear_filter.CreateDefault(context,
+-                                                 options_trianglestrip);
+-  pipelines->yuv_to_rgb_filter.CreateDefault(context, options_trianglestrip);
++      context, options_no_msaa_no_depth_stencil_src, {supports_decal},
++      kEagerDefaults);
++  pipelines->linear_to_srgb_filter.CreateDefault(context, options_trianglestrip,
++                                                 {}, kEagerDefaults);
++  pipelines->srgb_to_linear_filter.CreateDefault(context, options_trianglestrip,
++                                                 {}, kEagerDefaults);
++  pipelines->yuv_to_rgb_filter.CreateDefault(context, options_trianglestrip, {},
++                                             kEagerDefaults);
+ 
+   if (context.GetBackendType() == Context::BackendType::kOpenGLES) {
+ #if defined(IMPELLER_ENABLE_OPENGLES) && !defined(FML_OS_MACOSX) && \
+     !defined(FML_OS_EMSCRIPTEN)
+     // GLES only shader that is unsupported on macOS and web.
+-    pipelines->tiled_texture_external.CreateDefault(context,
+-                                                    options_trianglestrip);
+-    pipelines->tiled_texture_uv_external.CreateDefault(context,
+-                                                       options_trianglestrip);
++    pipelines->tiled_texture_external.CreateDefault(
++        context, options_trianglestrip, {}, kEagerDefaults);
++    pipelines->tiled_texture_uv_external.CreateDefault(
++        context, options_trianglestrip, {}, kEagerDefaults);
+ #endif  // !defined(FML_OS_MACOSX)
+ 
+ #if defined(IMPELLER_ENABLE_OPENGLES)
+     // Only used by the Gaussian blur downsample, like `texture_downsample`.
+     pipelines->texture_downsample_gles.CreateDefault(
+-        context, options_no_msaa_no_depth_stencil);
++        context, options_no_msaa_no_depth_stencil, {}, kEagerDefaults);
+ #endif  // IMPELLER_ENABLE_OPENGLES
+   }
+ 
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+@@ -192,6 +192,10 @@
+   if (surface_caps.minImageCount >= 7u) {
+     swapchain_info.minImageCount = surface_caps.minImageCount;
+   }
++#elif defined(_WIN32)
++  // Windows drivers report two images, which FIFO presents without stalls on
++  // the desktop. Each extra image costs a window-sized color buffer.
++  swapchain_info.minImageCount = surface_caps.minImageCount;
+ #endif
+   swapchain_info.imageArrayLayers = 1u;
+   // Swapchain images are primarily used as color attachments (via resolve) or
