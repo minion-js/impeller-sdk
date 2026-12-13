@@ -1,3 +1,16 @@
+diff --git a/engine/src/flutter/impeller/entity/geometry/line_geometry.cc b/engine/src/flutter/impeller/entity/geometry/line_geometry.cc
+index 3664645b..3a3061f1 100644
+--- a/engine/src/flutter/impeller/entity/geometry/line_geometry.cc
++++ b/engine/src/flutter/impeller/entity/geometry/line_geometry.cc
+@@ -83,7 +83,7 @@ namespace {
+ /// If we round up, it drops down a half.  If we round down it bumps up a half.
+ Scalar RoundToHalf(Scalar x) {
+   Scalar whole;
+-  std::modf(x, &whole);
++  (void)std::modf(x, &whole);
+   return whole + 0.5;
+ }
+ }  // namespace
 diff --git a/engine/src/flutter/impeller/toolkit/interop/fragment_program.h b/engine/src/flutter/impeller/toolkit/interop/fragment_program.h
 index ecfb7e7f..3209ef2b 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/fragment_program.h

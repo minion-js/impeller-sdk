@@ -286,7 +286,7 @@ jobs:
             - name: Verify the patched wasm SDK
               run: |
                   archive=out/impeller-sdk-wasm32.zip
-                  unzip -p "$archive" include/impeller.h | grep '^#define IMPELLER_MINION_EXTENSIONS 9$'
+                  unzip -p "$archive" include/impeller.h | grep '^#define IMPELLER_MINION_EXTENSIONS 10$'
                   sdk=$RUNNER_TEMP/impeller-sdk-wasm32
                   unzip -q "$archive" -d "$sdk"
                   emsdk=$IMPELLER_SDK_WORK/flutter/engine/src/flutter/prebuilts/emsdk
