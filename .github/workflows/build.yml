@@ -220,7 +220,7 @@ jobs:
                   machine = {"x64": 0x8664, "arm64": 0xAA64}[cpu]
                   with zipfile.ZipFile(archive) as sdk:
                       header = sdk.read("include/impeller.h").decode()
-                      assert "#define IMPELLER_MINION_EXTENSIONS 10\n" in header
+                      assert "#define IMPELLER_MINION_EXTENSIONS 11\n" in header
                       for name in ("lib/impeller.dll", "bin/impellerc.exe"):
                           image = sdk.read(name)
                           pe = struct.unpack_from("<I", image, 0x3C)[0]
@@ -232,9 +232,11 @@ jobs:
                           b"ImpellerTextureCreateVulkanExternalNew",
                           b"ImpellerSurfaceReadPixelsNew",
                           b"ImpellerFragmentProgramCompileVulkanNew",
+                          b"ImpellerVulkanSwapchainSetExtendedRangeNew",
+                          b"ImpellerSurfaceCreateVulkanOffscreenWithFormatNew",
                       ):
                           assert symbol + b"\0" in dll, symbol
-                  print(f"{archive}: {cpu}, extension level 9")
+                  print(f"{archive}: {cpu}, extension level 11")
                   EOF
 
             - uses: actions/upload-artifact@v4
@@ -286,7 +288,7 @@ jobs:
             - name: Verify the patched wasm SDK
               run: |
                   archive=out/impeller-sdk-wasm32.zip
-                  unzip -p "$archive" include/impeller.h | grep '^#define IMPELLER_MINION_EXTENSIONS 10$'
+                  unzip -p "$archive" include/impeller.h | grep '^#define IMPELLER_MINION_EXTENSIONS 11$'
                   sdk=$RUNNER_TEMP/impeller-sdk-wasm32
                   unzip -q "$archive" -d "$sdk"
                   emsdk=$IMPELLER_SDK_WORK/flutter/engine/src/flutter/prebuilts/emsdk

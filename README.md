@@ -15,7 +15,7 @@ for Minion's renderer, and package the SDK for every Minion platform.
 
 ## What the patches add
 
-`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `9`). Guard every use so the
+`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `11`). Guard every use so the
 same code still compiles against the stock SDK:
 
 ```c
@@ -298,7 +298,8 @@ runtime, which does not build for WebAssembly.
 | `external-texture` | Direct3D 11 texture import and surface readback (extension level 9) |
 | `wasm` | The wasm32 target: GLSL ES 3.00 shaders on WebGL 2, `-pthread`, wasm setjmp, no LTO, the static SDK zip |
 | `desktop-memory` | On Windows, build uncommon pipelines on first use and request the minimum KHR swapchain images |
-| `gles-runtime-stage` | Compile Minion runtime effects for OpenGL ES (`ImpellerFragmentProgramCompileGLESNew`), visit their tightly packed inputs, and let live backdrops use GLES stages |
+| `gles-runtime-stage` | Compile Minion runtime effects for OpenGL ES (`ImpellerFragmentProgramCompileGLESNew`), visit their tightly packed inputs, and let live backdrops use GLES stages (extension level 10) |
+| `hdr-output` | `kImpellerPixelFormatRGBA16Float`, RGBA16F Vulkan offscreen surfaces, extended-range scRGB Vulkan swapchains (`VK_EXT_swapchain_colorspace`) and RGBA16F GLES layers under an RGBA16F default framebuffer (extension level 11) |
 
 `glslang-compact-instructions` applies to the separate glslang checkout.
 
