@@ -220,7 +220,7 @@ jobs:
                   machine = {"x64": 0x8664, "arm64": 0xAA64}[cpu]
                   with zipfile.ZipFile(archive) as sdk:
                       header = sdk.read("include/impeller.h").decode()
-                      assert "#define IMPELLER_MINION_EXTENSIONS 9\n" in header
+                      assert "#define IMPELLER_MINION_EXTENSIONS 10\n" in header
                       for name in ("lib/impeller.dll", "bin/impellerc.exe"):
                           image = sdk.read(name)
                           pe = struct.unpack_from("<I", image, 0x3C)[0]
