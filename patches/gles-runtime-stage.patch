@@ -1,3 +1,22 @@
+diff --git a/engine/src/flutter/impeller/toolkit/interop/fragment_program.h b/engine/src/flutter/impeller/toolkit/interop/fragment_program.h
+index ecfb7e7f..3209ef2b 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/fragment_program.h
++++ b/engine/src/flutter/impeller/toolkit/interop/fragment_program.h
+@@ -29,11 +29,13 @@ class FragmentProgram final
+   std::shared_ptr<RuntimeStage> FindRuntimeStage(
+       RuntimeStageBackend backend) const;
+ 
++  // Minion: callers check before FindRuntimeStage, which logs a miss.
++  std::set<RuntimeStageBackend> GetAvailableStages() const;
++
+  private:
+   RuntimeStage::Map stages_;
+   bool is_valid_ = false;
+ 
+-  std::set<RuntimeStageBackend> GetAvailableStages() const;
+ };
+ 
+ const char* RuntimeStageBackendToString(RuntimeStageBackend backend);
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
 index 5c109496..63c88b5a 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
