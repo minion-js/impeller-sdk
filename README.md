@@ -298,6 +298,7 @@ runtime, which does not build for WebAssembly.
 | `external-texture` | Direct3D 11 texture import and surface readback (extension level 9) |
 | `wasm` | The wasm32 target: GLSL ES 3.00 shaders on WebGL 2, `-pthread`, wasm setjmp, no LTO, the static SDK zip |
 | `desktop-memory` | On Windows, build uncommon pipelines on first use and request the minimum KHR swapchain images |
+| `gles-runtime-stage` | Compile Minion runtime effects for OpenGL ES (`ImpellerFragmentProgramCompileGLESNew`), visit their tightly packed inputs, and let live backdrops use GLES stages |
 
 `glslang-compact-instructions` applies to the separate glslang checkout.
 

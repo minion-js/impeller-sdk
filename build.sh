@@ -143,6 +143,7 @@ FLUTTER_PATCHES=(
     external-texture
     wasm
     desktop-memory
+    gles-runtime-stage
 )
 
 # Maps an Android ABI to the engine's --android-cpu value.

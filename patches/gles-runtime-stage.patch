@@ -1,0 +1,159 @@
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+index 5c109496..63c88b5a 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+@@ -1138,7 +1138,16 @@ bool ImpellerDisplayListBuilderDrawLiveBackdrop(
+         ToImpellerType(input.size).IsEmpty()) {
+       return false;
+     }
+-    output.stage = GetPeer(input.program)->FindRuntimeStage(RuntimeStageBackend::kVulkan);
++    // A Minion program carries the stage of the backend it was compiled for.
++    const auto* program = GetPeer(input.program);
++    const auto available = program->GetAvailableStages();
++    for (const auto backend :
++         {RuntimeStageBackend::kVulkan, RuntimeStageBackend::kOpenGLES}) {
++      if (available.count(backend)) {
++        output.stage = program->FindRuntimeStage(backend);
++        break;
++      }
++    }
+     if (!output.stage) {
+       return false;
+     }
+@@ -2246,6 +2255,86 @@ ImpellerFragmentProgram ImpellerFragmentProgramCompileVulkanCachedNew(
+   return nullptr;
+ }
+ 
++IMPELLER_EXTERN_C
++ImpellerFragmentProgram ImpellerFragmentProgramCompileGLESNew(
++    const uint8_t* source,
++    size_t source_length,
++    ImpellerFragmentDiagnosticCallback on_error,
++    void* user_data) {
++#if defined(IMPELLER_MINION_RUNTIME_COMPILER)
++  if (source_length == 0) {
++    if (on_error) {
++      on_error("Empty GLSL fragment source.", user_data);
++    }
++    return nullptr;
++  }
++
++  using namespace impeller::compiler;
++  SourceOptions options("minion_runtime.frag", SourceType::kFragmentShader);
++  options.source_language = SourceLanguage::kGLSL;
++  // The GLES runtime-effect vertex shader is GLSL ES 1.00. Both stages must
++  // share that version to link, also on GLES 3 contexts.
++  options.target_platform = TargetPlatform::kRuntimeStageGLES;
++  options.entry_point_name = "minion_runtime_fragment_main";
++  Reflector::Options reflection;
++  reflection.target_platform = options.target_platform;
++  reflection.entry_point_name = options.entry_point_name;
++  reflection.shader_name = "minion_runtime";
++
++  auto source_data = std::make_shared<fml::NonOwnedMapping>(source, source_length);
++  Compiler compiler(source_data, options, std::move(reflection));
++  if (!compiler.IsValid()) {
++    if (on_error) {
++      on_error(compiler.GetErrorMessages().c_str(), user_data);
++    }
++    return nullptr;
++  }
++
++  RuntimeStageData stages;
++  auto stage = compiler.GetReflector()->GetRuntimeStageShaderData();
++  if (stage) {
++    stages.AddShader(stage);
++    auto program = Create<FragmentProgram>(stages.CreateMapping());
++    if (program->IsValid()) {
++      return program.Leak();
++    }
++  }
++  if (on_error) {
++    on_error("Could not package the compiled GLES runtime stage.", user_data);
++  }
++#else
++  if (on_error) {
++    on_error("This SDK does not include the GLES fragment compiler.", user_data);
++  }
++#endif
++  return nullptr;
++}
++
++IMPELLER_EXTERN_C
++bool ImpellerFragmentProgramVisitGLESBindings(
++    ImpellerFragmentProgram fragment_program,
++    ImpellerFragmentBindingCallback visit,
++    void* user_data) {
++  const auto* program = GetPeer(fragment_program);
++  if (!program->GetAvailableStages().count(RuntimeStageBackend::kOpenGLES)) {
++    return false;
++  }
++  auto stage = program->FindRuntimeStage(RuntimeStageBackend::kOpenGLES);
++  if (!stage || stage->GetShaderStage() != RuntimeShaderStage::kFragment) {
++    return false;
++  }
++  // RuntimeEffectContents reads GLES float uniforms tightly packed in
++  // declaration order.
++  for (const auto& uniform : stage->GetUniforms()) {
++    if (uniform.type == kSampledImage) {
++      visit(uniform.name.c_str(), 0, user_data);
++    } else if (uniform.type == kFloat) {
++      visit(uniform.name.c_str(), uniform.GetDartSize() / sizeof(float), user_data);
++    }
++  }
++  return true;
++}
++
+ IMPELLER_EXTERN_C
+ bool ImpellerFragmentProgramVisitVulkanBindings(
+     ImpellerFragmentProgram fragment_program,
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+index 7d0cbf55..2f4b49af 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+@@ -91,7 +91,7 @@ IMPELLER_EXTERN_C_BEGIN
+ /// can still compile against the stock SDK. The value grows when the
+ /// extensions change.
+ ///
+-#define IMPELLER_MINION_EXTENSIONS 9
++#define IMPELLER_MINION_EXTENSIONS 10
+ 
+ //------------------------------------------------------------------------------
+ /// The current Impeller API version.
+@@ -1720,6 +1720,27 @@ IMPELLER_EXPORT bool ImpellerFragmentProgramVisitVulkanBindings(
+     ImpellerFragmentBindingCallback IMPELLER_NONNULL visit,
+     void* IMPELLER_NULLABLE user_data);
+ 
++/// Minion extension. Compile a self-contained OpenGL ES runtime effect from
++/// the same GLSL accepted by ImpellerFragmentProgramCompileVulkanNew. This
++/// CPU operation does not need a context or a render thread.
++///
++/// @return     A new fragment program reference, or NULL on failure.
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerFragmentProgram IMPELLER_NULLABLE
++ImpellerFragmentProgramCompileGLESNew(
++    const uint8_t* IMPELLER_NONNULL source,
++    size_t source_length,
++    ImpellerFragmentDiagnosticCallback IMPELLER_NULLABLE on_error,
++    void* IMPELLER_NULLABLE user_data);
++
++/// Minion extension. Visit active OpenGL ES inputs in the order required by
++/// ImpellerColorSourceCreateFragmentProgramNew. Floats are tightly packed.
++///
++/// @return     Whether the program includes an OpenGL ES fragment stage.
++IMPELLER_EXPORT bool ImpellerFragmentProgramVisitGLESBindings(
++    ImpellerFragmentProgram IMPELLER_NONNULL fragment_program,
++    ImpellerFragmentBindingCallback IMPELLER_NONNULL visit,
++    void* IMPELLER_NULLABLE user_data);
++
+ /// Prepare a source-over rectangle pipeline on the Vulkan compile queue.
+ /// This call waits on the caller's worker. Pass true for a Minion offscreen
+ /// RGBA8 surface or false for a multisampled swapchain target.
+@@ -2648,7 +2669,7 @@ bool ImpellerDisplayListBuilderDrawTextureAtlas(
+     const ImpellerRect* IMPELLER_NONNULL destinations,
+     size_t count);
+ 
+-/// One Vulkan runtime-effect draw within a live backdrop material.
++/// One Vulkan or OpenGL ES runtime-effect draw within a live backdrop material.
+ typedef struct {
+   ImpellerFragmentProgram IMPELLER_NONNULL program;
+   const uint8_t* IMPELLER_NULLABLE uniforms;

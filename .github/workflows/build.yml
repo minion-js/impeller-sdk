@@ -23,19 +23,61 @@ on:
                 description: Windows runner label (Visual Studio with the x64 and ARM64 C++ tools)
                 type: string
                 default: windows-latest
+            targets:
+                description: >-
+                    Comma-separated targets to build, for example windows-x64,android-arm64-v8a,wasm32
+                    (test runs only; empty builds every target and a release needs every platform)
+                type: string
+                default: ''
 
 permissions:
     contents: read
 
 jobs:
+    # Narrows each platform's matrix to the requested targets.
+    plan:
+        runs-on: ubuntu-latest
+        outputs:
+            android: ${{ steps.plan.outputs.android }}
+            ios: ${{ steps.plan.outputs.ios }}
+            windows: ${{ steps.plan.outputs.windows }}
+            wasm: ${{ steps.plan.outputs.wasm }}
+        steps:
+            - id: plan
+              env:
+                  TARGETS: ${{ inputs.targets }}
+                  SKIP_IOS: ${{ inputs.skip_ios }}
+              run: |
+                  pick() {
+                      local name=$1 prefix=$2 json= item
+                      shift 2
+                      for item in "$@"; do
+                          if [[ -z ${TARGETS// /} ]] || [[ ,${TARGETS// /}, == *,$prefix$item,* ]]; then
+                              json+=${json:+,}\"$item\"
+                          fi
+                      done
+                      echo "$name=[$json]" >> "$GITHUB_OUTPUT"
+                  }
+                  pick android android- arm64-v8a armeabi-v7a x86_64
+                  if [[ $SKIP_IOS == true ]]; then
+                      echo "ios=[]" >> "$GITHUB_OUTPUT"
+                  else
+                      pick ios '' ios-arm64 ios-simulator-arm64 ios-simulator-x86_64
+                  fi
+                  pick windows '' windows-x64 windows-arm64
+                  pick wasm '' wasm32
+                  cat "$GITHUB_OUTPUT"
+
     build:
+        needs: plan
+        if: ${{ needs.plan.outputs.android != '[]' }}
         name: ${{ matrix.abi }}
         runs-on: ${{ inputs.runner }}
         timeout-minutes: 360
         strategy:
             fail-fast: false
             matrix:
-                abi: [arm64-v8a, armeabi-v7a, x86_64]
+                abi: ${{ fromJSON(needs.plan.outputs.android) }}
         steps:
             - uses: actions/checkout@v4
 
@@ -75,14 +117,15 @@ jobs:
                   if-no-files-found: error
 
     build-ios:
-        if: ${{ !inputs.skip_ios }}
+        needs: plan
+        if: ${{ needs.plan.outputs.ios != '[]' }}
         name: ${{ matrix.target }}
         runs-on: ${{ inputs.ios_runner }}
         timeout-minutes: 360
         strategy:
             fail-fast: false
             matrix:
-                target: [ios-arm64, ios-simulator-arm64, ios-simulator-x86_64]
+                target: ${{ fromJSON(needs.plan.outputs.ios) }}
         steps:
             - uses: actions/checkout@v4
 
@@ -122,13 +165,15 @@ jobs:
                   if-no-files-found: error
 
     build-windows:
+        needs: plan
+        if: ${{ needs.plan.outputs.windows != '[]' }}
         name: ${{ matrix.target }}
         runs-on: ${{ inputs.windows_runner }}
         timeout-minutes: 360
         strategy:
             fail-fast: false
             matrix:
-                target: [windows-x64, windows-arm64]
+                target: ${{ fromJSON(needs.plan.outputs.windows) }}
         defaults:
             run:
                 # Git Bash.
@@ -200,6 +245,8 @@ jobs:
                   if-no-files-found: error
 
     build-wasm:
+        needs: plan
+        if: ${{ needs.plan.outputs.wasm != '[]' }}
         name: wasm32
         runs-on: ${{ inputs.runner }}
         timeout-minutes: 360
@@ -267,7 +314,7 @@ jobs:
     # Publishes the Android, iOS, Windows and wasm SDKs together.
     release:
         if: >-
-            ${{ !cancelled() && inputs.release && needs.build.result == 'success' &&
+            ${{ !cancelled() && inputs.release && inputs.targets == '' && needs.build.result == 'success' &&
                 needs.build-ios.result == 'success' && needs.build-windows.result == 'success' &&
                 needs.build-wasm.result == 'success' }}
         needs: [build, build-ios, build-windows, build-wasm]
