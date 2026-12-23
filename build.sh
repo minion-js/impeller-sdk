@@ -145,6 +145,7 @@ FLUTTER_PATCHES=(
     desktop-memory
     gles-runtime-stage
     hdr-output
+    nested-text
 )
 
 # Maps an Android ABI to the engine's --android-cpu value.

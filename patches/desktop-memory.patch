@@ -364,3 +364,51 @@
  #endif
    swapchain_info.imageArrayLayers = 1u;
    // Swapchain images are primarily used as color attachments (via resolve) or
+--- a/engine/src/flutter/impeller/core/host_buffer.cc
++++ b/engine/src/flutter/impeller/core/host_buffer.cc
+@@ -7,6 +7,7 @@
+ #include <cstring>
+ #include <tuple>
+ 
++#include "flutter/fml/build_config.h"
+ #include "impeller/base/validation.h"
+ #include "impeller/core/allocator.h"
+ #include "impeller/core/buffer_view.h"
+@@ -16,7 +17,13 @@
+ 
+ namespace impeller {
+ 
++#if defined(FML_OS_WIN)
++// Each block exists once per frame in flight, and a desktop frame rarely fills
++// more than one of this size. A frame that needs more takes more blocks.
++constexpr size_t kAllocatorBlockSize = 262144;  // 256 Kb.
++#else
+ constexpr size_t kAllocatorBlockSize = 1024000;  // 1024 Kb.
++#endif
+ 
+ std::shared_ptr<HostBuffer> HostBuffer::Create(
+     const std::shared_ptr<Allocator>& allocator,
+--- a/engine/src/flutter/impeller/typographer/backends/skia/typographer_context_skia.cc
++++ b/engine/src/flutter/impeller/typographer/backends/skia/typographer_context_skia.cc
+@@ -11,6 +11,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "flutter/fml/build_config.h"
+ #include "flutter/fml/logging.h"
+ #include "flutter/fml/trace_event.h"
+ #include "fml/closure.h"
+@@ -215,7 +216,13 @@
+   // Because we can't grow the skyline packer horizontally, pick a reasonable
+   // large width for all atlases.
+   static constexpr int64_t kAtlasWidth = 4096;
++#if defined(FML_OS_WIN)
++  // The atlas grows with the text an app shows, so a small app keeps a small
++  // atlas.
++  static constexpr int64_t kMinAtlasHeight = 256;
++#else
+   static constexpr int64_t kMinAtlasHeight = 1024;
++#endif
+ 
+   ISize current_size = ISize(kAtlasWidth, kMinAtlasHeight);
+   if (atlas_context->GetAtlasSize().height > current_size.height) {
