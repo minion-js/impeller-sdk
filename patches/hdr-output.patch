@@ -1,0 +1,507 @@
+diff --git a/engine/src/flutter/impeller/renderer/backend/gles/capabilities_gles.cc b/engine/src/flutter/impeller/renderer/backend/gles/capabilities_gles.cc
+index 07f2db22d2..aeb84b474d 100644
+--- a/engine/src/flutter/impeller/renderer/backend/gles/capabilities_gles.cc
++++ b/engine/src/flutter/impeller/renderer/backend/gles/capabilities_gles.cc
+@@ -380,7 +380,11 @@ bool CapabilitiesGLES::SupportsTriangleFan() const {
+ }
+ 
+ PixelFormat CapabilitiesGLES::GetDefaultColorFormat() const {
+-  return PixelFormat::kR8G8B8A8UNormInt;
++  return default_color_format_;
++}
++
++void CapabilitiesGLES::SetOffscreenFormat(PixelFormat format) const {
++  default_color_format_ = format;
+ }
+ 
+ PixelFormat CapabilitiesGLES::GetDefaultStencilFormat() const {
+diff --git a/engine/src/flutter/impeller/renderer/backend/gles/capabilities_gles.h b/engine/src/flutter/impeller/renderer/backend/gles/capabilities_gles.h
+index db0ced8471..fcf4f489d0 100644
+--- a/engine/src/flutter/impeller/renderer/backend/gles/capabilities_gles.h
++++ b/engine/src/flutter/impeller/renderer/backend/gles/capabilities_gles.h
+@@ -171,6 +171,10 @@ class CapabilitiesGLES final
+   // |Capabilities|
+   PixelFormat GetDefaultColorFormat() const override;
+ 
++  /// The format of offscreen layers: RGBA8, or RGBA16F while the default
++  /// framebuffer is extended-range.
++  void SetOffscreenFormat(PixelFormat format) const;
++
+   // |Capabilities|
+   PixelFormat GetDefaultStencilFormat() const override;
+ 
+@@ -215,6 +219,7 @@ class CapabilitiesGLES final
+   uint32_t max_sampler_anisotropy_ = 1;
+   int32_t max_shader_compiler_threads_ = 0;
+   PixelFormat default_glyph_atlas_format_ = PixelFormat::kUnknown;
++  mutable PixelFormat default_color_format_ = PixelFormat::kR8G8B8A8UNormInt;
+ };
+ 
+ }  // namespace impeller
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.cc
+index 8531c52ce5..35bbcb35ee 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.cc
+@@ -142,6 +142,11 @@ CapabilitiesVK::GetEnabledInstanceExtensions() const {
+     has_wsi = true;
+   }
+ 
++  // Extended-range (scRGB) swapchains for HDR displays.
++  if (HasExtension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
++    required.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
++  }
++
+   if (HasExtension("VK_KHR_android_surface")) {
+     required.push_back("VK_KHR_android_surface");
+     has_wsi = true;
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/surface_context_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/surface_context_vk.cc
+index e5803e0e71..adf1d7efe5 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/surface_context_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/surface_context_vk.cc
+@@ -120,6 +120,17 @@ void SurfaceContextVK::UpdateSurfaceSize(const ISize& size) const {
+   swapchain_->UpdateSurfaceSize(size);
+ }
+ 
++void SurfaceContextVK::SetExtendedRange(bool extended) const {
++  if (swapchain_) {
++    swapchain_->SetExtendedRange(extended);
++  }
++}
++
++bool SurfaceContextVK::IsExtendedRange() const {
++  return swapchain_ && swapchain_->IsValid() &&
++         swapchain_->GetSurfaceFormat() == vk::Format::eR16G16B16A16Sfloat;
++}
++
+ const vk::Device& SurfaceContextVK::GetDevice() const {
+   return parent_->GetDevice();
+ }
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/surface_context_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/surface_context_vk.h
+index 026493807e..6a14f5b978 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/surface_context_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/surface_context_vk.h
+@@ -100,6 +100,13 @@ class SurfaceContextVK : public Context,
+   ///        recreated on the next frame.
+   void UpdateSurfaceSize(const ISize& size) const;
+ 
++  /// @brief Asks for an extended-range scRGB swapchain (RGBA16F) from the next
++  ///        frame when the surface supports one.
++  void SetExtendedRange(bool extended) const;
++
++  /// @brief Whether the current swapchain is extended-range scRGB.
++  bool IsExtendedRange() const;
++
+   /// @brief Can be called when the surface is destroyed to reduce memory usage.
+   void TeardownSwapchain();
+ 
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+index 7cd7cb0886..ddf4df07a6 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+@@ -75,7 +75,17 @@ static bool ContainsFormat(const std::vector<vk::SurfaceFormatKHR>& formats,
+ 
+ static std::optional<vk::SurfaceFormatKHR> ChooseSurfaceFormat(
+     const std::vector<vk::SurfaceFormatKHR>& formats,
+-    PixelFormat preference) {
++    PixelFormat preference,
++    bool extended_range) {
++  const vk::SurfaceFormatKHR scrgb{vk::Format::eR16G16B16A16Sfloat,
++                                   vk::ColorSpaceKHR::eExtendedSrgbLinearEXT};
++  if (extended_range && ContainsFormat(formats, scrgb)) {
++    return scrgb;
++  }
++  // An earlier extended-range swapchain left the offscreen format at RGBA16F.
++  if (preference == PixelFormat::kR16G16B16A16Float) {
++    preference = PixelFormat::kB8G8R8A8UNormInt;
++  }
+   const auto colorspace = vk::ColorSpaceKHR::eSrgbNonlinear;
+   const auto vk_preference =
+       vk::SurfaceFormatKHR{ToVKImageFormat(preference), colorspace};
+@@ -118,16 +128,20 @@ std::shared_ptr<KHRSwapchainImplVK> KHRSwapchainImplVK::Create(
+     vk::UniqueSurfaceKHR surface,
+     const ISize& size,
+     bool enable_msaa,
+-    vk::SwapchainKHR old_swapchain) {
+-  return std::shared_ptr<KHRSwapchainImplVK>(new KHRSwapchainImplVK(
+-      context, std::move(surface), size, enable_msaa, old_swapchain));
++    vk::SwapchainKHR old_swapchain,
++    bool extended_range) {
++  return std::shared_ptr<KHRSwapchainImplVK>(
++      new KHRSwapchainImplVK(context, std::move(surface), size, enable_msaa,
++                             old_swapchain, extended_range));
+ }
+ 
+ KHRSwapchainImplVK::KHRSwapchainImplVK(const std::shared_ptr<Context>& context,
+                                        vk::UniqueSurfaceKHR surface,
+                                        const ISize& size,
+                                        bool enable_msaa,
+-                                       vk::SwapchainKHR old_swapchain) {
++                                       vk::SwapchainKHR old_swapchain,
++                                       bool extended_range)
++    : extended_range_(extended_range) {
+   if (!context) {
+     VALIDATION_LOG << "Cannot create a swapchain without a context.";
+     return;
+@@ -152,7 +166,8 @@ KHRSwapchainImplVK::KHRSwapchainImplVK(const std::shared_ptr<Context>& context,
+   }
+ 
+   const auto format = ChooseSurfaceFormat(
+-      formats, vk_context.GetCapabilities()->GetDefaultColorFormat());
++      formats, vk_context.GetCapabilities()->GetDefaultColorFormat(),
++      extended_range);
+   if (!format.has_value()) {
+     VALIDATION_LOG << "Swapchain has no supported formats.";
+     return;
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.h
+index 48003faa5e..574cbb8782 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.h
+@@ -35,7 +35,8 @@ class KHRSwapchainImplVK final
+       vk::UniqueSurfaceKHR surface,
+       const ISize& size,
+       bool enable_msaa = true,
+-      vk::SwapchainKHR old_swapchain = VK_NULL_HANDLE);
++      vk::SwapchainKHR old_swapchain = VK_NULL_HANDLE,
++      bool extended_range = false);
+ 
+   ~KHRSwapchainImplVK();
+ 
+@@ -62,6 +63,10 @@ class KHRSwapchainImplVK final
+ 
+   const ISize& GetSize() const;
+ 
++  /// Whether this swapchain was created for an extended-range request, met or
++  /// not (GetSurfaceFormat says which).
++  bool IsExtendedRangeRequested() const { return extended_range_; }
++
+   void AddFinalCommandBuffer(std::shared_ptr<CommandBuffer> cmd_buffer);
+ 
+   std::optional<ISize> GetCurrentUnderlyingSurfaceSize() const;
+@@ -78,13 +83,15 @@ class KHRSwapchainImplVK final
+   size_t current_frame_ = 0u;
+   ISize size_;
+   bool enable_msaa_ = true;
++  bool extended_range_ = false;
+   bool is_valid_ = false;
+ 
+   KHRSwapchainImplVK(const std::shared_ptr<Context>& context,
+                      vk::UniqueSurfaceKHR surface,
+                      const ISize& size,
+                      bool enable_msaa,
+-                     vk::SwapchainKHR old_swapchain);
++                     vk::SwapchainKHR old_swapchain,
++                     bool extended_range);
+ 
+   bool Present(const std::shared_ptr<KHRSwapchainImageVK>& image,
+                uint32_t index);
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc
+index 538091847e..538f7d0b33 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.cc
+@@ -40,6 +40,11 @@ void KHRSwapchainVK::UpdateSurfaceSize(const ISize& size) {
+   size_ = size;
+ }
+ 
++void KHRSwapchainVK::SetExtendedRange(bool extended) {
++  // Like a resize, the next acquire recreates a swapchain that differs.
++  extended_range_ = extended;
++}
++
+ void KHRSwapchainVK::AddFinalCommandBuffer(
+     std::shared_ptr<CommandBuffer> cmd_buffer) const {
+   impl_->AddFinalCommandBuffer(std::move(cmd_buffer));
+@@ -59,7 +64,8 @@ std::unique_ptr<Surface> KHRSwapchainVK::AcquireNextDrawable(
+ 
+   // Do not call AcquireNextDrawable if the impl_ has a mismatched size.
+   // Acquiring an image without presenting it can cause leaks.
+-  if (size_ == impl_->GetSize()) {
++  if (size_ == impl_->GetSize() &&
++      extended_range_ == impl_->IsExtendedRangeRequested()) {
+     auto result = impl_->AcquireNextDrawable();
+     if (!result.out_of_date) {
+       return std::move(result.surface);
+@@ -90,7 +96,8 @@ std::unique_ptr<Surface> KHRSwapchainVK::AcquireNextDrawable(
+                                              std::move(surface),  //
+                                              size_,               //
+                                              enable_msaa_,        //
+-                                             *old_swapchain       //
++                                             *old_swapchain,      //
++                                             extended_range_      //
+   );
+   if (!new_impl || !new_impl->IsValid()) {
+     VALIDATION_LOG << "Could not update swapchain.";
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.h
+index 39648cf2ff..16128960bf 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_vk.h
+@@ -37,6 +37,9 @@ class KHRSwapchainVK final : public SwapchainVK {
+   // |SwapchainVK|
+   void UpdateSurfaceSize(const ISize& size) override;
+ 
++  // |SwapchainVK|
++  void SetExtendedRange(bool extended) override;
++
+   // |SwapchainVK|
+   void AddFinalCommandBuffer(
+       std::shared_ptr<CommandBuffer> cmd_buffer) const override;
+@@ -47,6 +50,7 @@ class KHRSwapchainVK final : public SwapchainVK {
+   std::shared_ptr<KHRSwapchainImplVK> impl_;
+   ISize size_;
+   const bool enable_msaa_;
++  bool extended_range_ = false;
+ 
+   KHRSwapchainVK(const std::shared_ptr<Context>& context,
+                  vk::UniqueSurfaceKHR surface,
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h
+index 795b75847b..0aae2664e7 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/swapchain_vk.h
+@@ -66,6 +66,10 @@ class SwapchainVK {
+   ///        recreated on the next frame.
+   virtual void UpdateSurfaceSize(const ISize& size) = 0;
+ 
++  /// @brief Asks for an extended-range scRGB swapchain from the next frame.
++  ///        Swapchains that cannot present one ignore it.
++  virtual void SetExtendedRange(bool extended) {}
++
+  protected:
+   SwapchainVK();
+ };
+diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
+index 743746c262..4a83351427 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.cc
+@@ -89,6 +89,16 @@ void SwapchainVK::SetSize(const ISize& size) {
+   }
+ }
+ 
++void SwapchainVK::SetExtendedRange(bool extended) {
++  if (IsValid()) {
++    surface_context_->SetExtendedRange(extended);
++  }
++}
++
++bool SwapchainVK::IsExtendedRange() const {
++  return IsValid() && surface_context_->IsExtendedRange();
++}
++
+ ScopedObject<SurfaceVK> SwapchainVK::AcquireNextSurface() {
+   if (!IsValid()) {
+     return nullptr;
+diff --git a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
+index a6ae721023..50e24ef640 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
++++ b/engine/src/flutter/impeller/toolkit/interop/backend/vulkan/swapchain_vk.h
+@@ -35,6 +35,8 @@ class SwapchainVK final
+   SwapchainVK& operator=(const SwapchainVK&) = delete;
+ 
+   void SetSize(const ISize& size);
++  void SetExtendedRange(bool extended);
++  bool IsExtendedRange() const;
+   ScopedObject<SurfaceVK> AcquireNextSurface();
+ 
+  private:
+diff --git a/engine/src/flutter/impeller/toolkit/interop/formats.h b/engine/src/flutter/impeller/toolkit/interop/formats.h
+index 1af707cc27..3f0a45173d 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/formats.h
++++ b/engine/src/flutter/impeller/toolkit/interop/formats.h
+@@ -416,6 +416,8 @@ constexpr PixelFormat ToImpellerType(ImpellerPixelFormat format) {
+       return PixelFormat::kR32G32B32A32Float;
+     case kImpellerPixelFormatBGRA8888:
+       return PixelFormat::kB8G8R8A8UNormInt;
++    case kImpellerPixelFormatRGBA16Float:
++      return PixelFormat::kR16G16B16A16Float;
+   }
+   return PixelFormat::kR8G8B8A8UNormInt;
+ }
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+index 63c88b5a79..e6a01d074d 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+@@ -52,6 +52,7 @@
+ #include "impeller/toolkit/interop/typography_context.h"
+ 
+ #if IMPELLER_ENABLE_OPENGLES
++#include "impeller/renderer/backend/gles/capabilities_gles.h"
+ #include "impeller/renderer/backend/gles/context_gles.h"
+ #include "impeller/renderer/backend/gles/texture_gles.h"
+ #include "impeller/toolkit/interop/backend/gles/context_gles.h"
+@@ -343,6 +344,25 @@ void ImpellerVulkanSwapchainSetSize(ImpellerVulkanSwapchain swapchain,
+ #endif
+ }
+ 
++IMPELLER_EXTERN_C
++void ImpellerVulkanSwapchainSetExtendedRangeNew(
++    ImpellerVulkanSwapchain swapchain,
++    bool extended) {
++#if IMPELLER_ENABLE_VULKAN
++  GetPeer(swapchain)->SetExtendedRange(extended);
++#endif
++}
++
++IMPELLER_EXTERN_C
++bool ImpellerVulkanSwapchainIsExtendedRangeNew(
++    ImpellerVulkanSwapchain swapchain) {
++#if IMPELLER_ENABLE_VULKAN
++  return GetPeer(swapchain)->IsExtendedRange();
++#else
++  return false;
++#endif
++}
++
+ IMPELLER_EXTERN_C
+ void ImpellerVulkanSwapchainRetain(ImpellerVulkanSwapchain swapchain) {
+   ObjectBase::SafeRetain(swapchain);
+@@ -952,6 +972,23 @@ ImpellerSurface ImpellerSurfaceCreateVulkanOffscreenNew(
+                                      *color_texture).Leak();
+ }
+ 
++IMPELLER_EXTERN_C
++ImpellerSurface ImpellerSurfaceCreateVulkanOffscreenWithFormatNew(
++    ImpellerContext context,
++    const ImpellerISize* size,
++    ImpellerPixelFormat format,
++    ImpellerTexture* color_texture) {
++  if (format != kImpellerPixelFormatRGBA8888 &&
++      format != kImpellerPixelFormatRGBA16Float) {
++    *color_texture = nullptr;
++    VALIDATION_LOG << "Offscreen surfaces are RGBA8888 or RGBA16Float.";
++    return nullptr;
++  }
++  return Surface::MakeVulkanOffscreen(*GetPeer(context), ToImpellerType(*size),
++                                     *color_texture, ToImpellerType(format))
++      .Leak();
++}
++
+ IMPELLER_EXTERN_C
+ ImpellerSurface ImpellerSurfaceCreateWrappedFBONew(ImpellerContext context,
+                                                    uint64_t fbo,
+@@ -962,6 +999,12 @@ ImpellerSurface ImpellerSurfaceCreateWrappedFBONew(ImpellerContext context,
+     VALIDATION_LOG << "Context is not OpenGL.";
+     return nullptr;
+   }
++  // Offscreen layers follow an extended-range (RGBA16F) default framebuffer,
++  // as Vulkan's follow its swapchain.
++  CapabilitiesGLES::Cast(*GetPeer(context)->GetContext()->GetCapabilities())
++      .SetOffscreenFormat(format == kImpellerPixelFormatRGBA16Float
++                              ? PixelFormat::kR16G16B16A16Float
++                              : PixelFormat::kR8G8B8A8UNormInt);
+   return Create<SurfaceGLES>(*GetPeer(context),       //
+                              fbo,                     //
+                              ToImpellerType(format),  //
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+index 2f4b49af50..9a9d4b3793 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+@@ -91,7 +91,7 @@ IMPELLER_EXTERN_C_BEGIN
+ /// can still compile against the stock SDK. The value grows when the
+ /// extensions change.
+ ///
+-#define IMPELLER_MINION_EXTENSIONS 10
++#define IMPELLER_MINION_EXTENSIONS 11
+ 
+ //------------------------------------------------------------------------------
+ /// The current Impeller API version.
+@@ -435,6 +435,9 @@ typedef enum ImpellerPixelFormat {
+   /// Minion extension. 8-bit BGRA, the usual layout of Windows video frames
+   /// and decoded images.
+   kImpellerPixelFormatBGRA8888,
++  /// Minion extension (level 11). 16-bit float RGBA: HDR video frames, HDR
++  /// effect targets and extended-range framebuffers.
++  kImpellerPixelFormatRGBA16Float,
+ } ImpellerPixelFormat;
+ 
+ typedef enum ImpellerTextureSampling {
+@@ -904,6 +907,34 @@ void ImpellerVulkanSwapchainSetSize(
+     ImpellerVulkanSwapchain IMPELLER_NONNULL swapchain,
+     const ImpellerISize* IMPELLER_NONNULL size);
+ 
++//------------------------------------------------------------------------------
++/// @brief      Minion extension (level 11). Asks for an extended-range
++///             swapchain: R16G16B16A16_SFLOAT images in
++///             VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT (scRGB: linear BT.709,
++///             1.0 is 80 nits) when the surface offers it, else the usual
++///             8-bit sRGB swapchain. The swapchain is recreated before the
++///             next acquire. While it is extended, the context's offscreen
++///             layers are RGBA16F too.
++///
++///             Impeller writes colors as they are: the caller converts its
++///             content to linear scRGB, for example with a save layer whose
++///             image filter decodes sRGB and scales by the display's SDR white
++///             level. Call on the swapchain's rendering thread between frames.
++///
++IMPELLER_EXPORT
++void ImpellerVulkanSwapchainSetExtendedRangeNew(
++    ImpellerVulkanSwapchain IMPELLER_NONNULL swapchain,
++    bool extended);
++
++//------------------------------------------------------------------------------
++/// @brief      Minion extension (level 11). Whether the swapchain's current
++///             images are extended-range scRGB. Reflects the swapchain that
++///             the latest acquire created.
++///
++IMPELLER_EXPORT
++bool ImpellerVulkanSwapchainIsExtendedRangeNew(
++    ImpellerVulkanSwapchain IMPELLER_NONNULL swapchain);
++
+ //------------------------------------------------------------------------------
+ /// @brief      Create a new Vulkan swapchain using a VkSurfaceKHR instance.
+ ///             Ownership of the surface is transferred over to Impeller. The
+@@ -978,6 +1009,20 @@ ImpellerSurfaceCreateVulkanOffscreenNew(
+     const ImpellerISize* IMPELLER_NONNULL size,
+     ImpellerTexture IMPELLER_NULLABLE* IMPELLER_NONNULL color_texture);
+ 
++//------------------------------------------------------------------------------
++/// @brief      Minion extension (level 11). Like
++///             ImpellerSurfaceCreateVulkanOffscreenNew with an explicit color
++///             format: kImpellerPixelFormatRGBA8888 or
++///             kImpellerPixelFormatRGBA16Float (HDR effect passes).
++///             ImpellerSurfaceReadPixelsNew reads RGBA8888 surfaces only.
++///
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerSurface IMPELLER_NULLABLE
++ImpellerSurfaceCreateVulkanOffscreenWithFormatNew(
++    ImpellerContext IMPELLER_NONNULL context,
++    const ImpellerISize* IMPELLER_NONNULL size,
++    ImpellerPixelFormat format,
++    ImpellerTexture IMPELLER_NULLABLE* IMPELLER_NONNULL color_texture);
++
+ //------------------------------------------------------------------------------
+ /// @brief      Create a new surface by wrapping an existing framebuffer object.
+ ///             The framebuffer must be complete as determined by
+diff --git a/engine/src/flutter/impeller/toolkit/interop/surface.cc b/engine/src/flutter/impeller/toolkit/interop/surface.cc
+index d9b2e763f5..ae4d7ac5fe 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/surface.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/surface.cc
+@@ -22,7 +22,8 @@ namespace impeller::interop {
+ ScopedObject<Surface> Surface::MakeVulkanOffscreen(
+     Context& context,
+     ISize size,
+-    ImpellerTexture& color_texture) {
++    ImpellerTexture& color_texture,
++    PixelFormat format) {
+   color_texture = nullptr;
+   if (!context.IsValid() || !context.IsVulkan() || size.IsEmpty()) {
+     return nullptr;
+@@ -39,7 +40,7 @@ ScopedObject<Surface> Surface::MakeVulkanOffscreen(
+       gpu, size, 1, "Interop Vulkan Offscreen",
+       RenderTarget::kDefaultColorAttachmentConfig,
+       RenderTarget::kDefaultStencilAttachmentConfig, nullptr, nullptr,
+-      PixelFormat::kR8G8B8A8UNormInt);
++      format);
+   if (!target.IsValid()) {
+     return nullptr;
+   }
+diff --git a/engine/src/flutter/impeller/toolkit/interop/surface.h b/engine/src/flutter/impeller/toolkit/interop/surface.h
+index 7d46e0f796..85321744fc 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/surface.h
++++ b/engine/src/flutter/impeller/toolkit/interop/surface.h
+@@ -21,7 +21,8 @@ class Surface
+   static ScopedObject<Surface> MakeVulkanOffscreen(
+       Context& context,
+       ISize size,
+-      ImpellerTexture& color_texture);
++      ImpellerTexture& color_texture,
++      PixelFormat format = PixelFormat::kR8G8B8A8UNormInt);
+ 
+   ~Surface() override;
+ 

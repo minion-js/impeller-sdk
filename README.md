@@ -1,19 +1,21 @@
 # Minion Impeller SDK
 
 Builds of Flutter's [Impeller interop SDK](https://github.com/flutter/flutter/tree/master/engine/src/flutter/impeller/toolkit/interop)
-(`impeller_sdk.zip`) for Android and iOS. The patch exposes typography features that the engine's
-text stack (`txt` / SkParagraph) already implements, adds explicit Vulkan drawable sizes for Android,
-and enables packaging the static SDK for iOS.
+(`impeller_sdk.zip`) for Android, iOS, Windows and the web. The patches expose typography features
+that the engine's text stack (`txt` / SkParagraph) already implements, extend the Vulkan backend
+for Minion's renderer, and package the SDK for every Minion platform.
 
 - Engine: flutter/flutter at the commit in [`REVISION`](REVISION)
   (`685f4cfaa9d07d1504a7d1bf8a8daa8573000d57`), the revision Minion pins.
 - Android ABIs: `arm64-v8a`, `armeabi-v7a`, `x86_64`.
 - iOS targets: arm64 devices and arm64 or x86_64 simulators.
+- Windows targets: `windows-x64`, `windows-arm64`.
+- Web target: `wasm32` (OpenGL ES 3 on WebGL 2, static library).
 - Releases: `<revision>-minion.<n>`, where `<n>` is [`RELEASE`](RELEASE).
 
-## What the patch adds
+## What the patches add
 
-`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `8`). Guard every use so the
+`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `11`). Guard every use so the
 same code still compiles against the stock SDK:
 
 ```c
@@ -65,8 +67,9 @@ into the surface, then sample its texture on the same context and render thread.
 draw clears to transparent and uses an offscreen submission. The surface has depth
 and stencil for Impeller clips and does not require an Android window or CPU readback.
 
-Android extension level 3 also exposes Impeller's runtime stage compiler through
-`ImpellerFragmentProgramCompileVulkanNew`. The synchronous call takes self-contained
+Extension level 3 also exposes Impeller's runtime stage compiler through
+`ImpellerFragmentProgramCompileVulkanNew` on Android, and on Windows since extension
+level 9. Builds without Vulkan (iOS, wasm32) return `NULL`. The synchronous call takes self-contained
 GLSL and can run on a worker thread without a graphics context. Use
 `ImpellerFragmentProgramVisitVulkanBindings` to discover the packed uniforms and
 sampler order before recording the effect into a display list.
@@ -118,6 +121,25 @@ recording thread drains the preceding work first. Drivers with Impeller's
 batching workaround continue to submit each pass. Submit an open group before
 drawing to the window or advancing the transient arena.
 
+Extension level 9 ([`patches/external-texture.patch`](patches/external-texture.patch)) adds:
+
+- `ImpellerTextureCreateVulkanExternalNew` imports a Direct3D 11 texture shared
+  through an NT handle (`IDXGIResource1::CreateSharedHandle`) as a sampled Vulkan
+  texture with `VK_KHR_external_memory_win32`, without copying it. Windows video and
+  camera frames use it. Elsewhere, or when the device cannot import the format, it
+  returns `NULL`.
+- `ImpellerSurfaceReadPixelsNew` copies a Vulkan offscreen surface into a caller
+  buffer (tightly packed premultiplied RGBA8, top row first) and waits for the GPU,
+  for golden test captures. It returns `false` for other surfaces and without Vulkan.
+- `kImpellerPixelFormatBGRA8888` for BGRA frames and images.
+- The runtime stage compiler on Windows (see extension level 3).
+
+The wasm32 SDK has the same header and extension level. Its OpenGL ES entry points
+(`ImpellerContextCreateOpenGLESNew`, `ImpellerSurfaceCreateWrappedFBONew`,
+`ImpellerTextureCreateWithOpenGLTextureHandleNew`, …), typography and display list
+extensions work on WebGL 2. The Vulkan entry points exist and fail: they return
+`NULL` or `false`.
+
 Vulkan swapchain drawables use Impeller's per-window surface context. The final
 onscreen command buffer is submitted with the swapchain's acquire semaphore and the
 transition to the presentation layout. Offscreen draws continue to use the device context.
@@ -142,30 +164,99 @@ https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-ios-arm64.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-ios-simulator-arm64.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-ios-simulator-x86_64.zip
+https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-windows-x64.zip
+https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-windows-arm64.zip
+https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-wasm32.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/SHA256SUMS
 ```
 
-Each zip includes `include/impeller.h`, `include/impeller.hpp`, `lib/libimpeller.a`,
-`README.md`, `examples/` and `LICENSE.sdk.md`. Android zips also include `lib/libimpeller.so`.
-On iOS, link the static library for the app's destination and CPU. Both platforms include
-`LICENSE` (Flutter's BSD-3-Clause license), `THIRD_PARTY_LICENSES` (the engine's license list for
-bundled third-party code), `MINION.md` and `interop.patch`. Android libraries retain their debug
-symbols. Strip them when packaging an Android app.
+Each zip includes `include/impeller.h`, `include/impeller.hpp`, `README.md`, `examples/` and
+`LICENSE.sdk.md`, and the libraries of its platform:
+
+| Platform | Libraries |
+| --- | --- |
+| Android | `lib/libimpeller.so`, `lib/libimpeller.a` |
+| iOS | `lib/libimpeller.a` (link the one for the app's destination and CPU) |
+| Windows | `lib/impeller.dll`, its import library `lib/impeller.dll.lib`, the static `lib/impeller.lib` and `bin/impellerc.exe`; ANGLE's `lib/libEGL.dll` and `lib/libGLESv2.dll` with their import libraries and `include/{EGL,GLES2,GLES3,KHR}` headers |
+| wasm32 | `lib/libimpeller.a` |
+
+Every zip also includes `LICENSE` (Flutter's BSD-3-Clause license), `THIRD_PARTY_LICENSES` (the
+engine's license list for bundled third-party code), `MINION.md` and the patches it was built
+with. Android libraries retain their debug symbols. Strip them when packaging an Android app.
+
+The Windows DLL links the C runtime statically and imports only Windows system DLLs
+(`KERNEL32.dll`, `USER32.dll`, `SHLWAPI.dll` and, delay-loaded for crash stack traces,
+`dbghelp.dll`); the caller passes Vulkan's `vkGetInstanceProcAddr` to
+`ImpellerContextCreateVulkanNew`. The Windows DLL also has Impeller's OpenGL ES backend
+(`ImpellerContextCreateOpenGLESNew`) for systems without Vulkan 1.1. Its zip bundles ANGLE from
+the engine checkout, built for Direct3D 11 (WARP when there is no GPU), which provides that
+OpenGL ES; ANGLE's license is `LICENSE.angle`. Its DLLs link the C runtime statically and import
+only Windows system DLLs. The wasm32 archive is built with the
+engine's Emscripten (3.1.70) with `-pthread` and `-sSUPPORT_LONGJMP=wasm`, without C++
+exceptions or LTO, so the archive holds wasm objects rather than LLVM bitcode. It links into
+Emscripten modules built with the same Emscripten version, `-pthread` and `-fwasm-exceptions`, as
+the Minion web runtime is; ICU, which Skia's paragraph layout needs, is inside the archive. It
+needs WebGL 2 (`-sMIN_WEBGL_VERSION=2`). The OpenGL ES context gets its functions through the
+callback passed to `ImpellerContextCreateOpenGLESNew`, so `-sGL_ENABLE_GET_PROC_ADDRESS=1` is
+needed for `emscripten_webgl_get_proc_address`. The font manager is empty: register fonts with
+`ImpellerTypographyContextRegisterFont`.
 
 ## Building
 
-Android targets need a Linux x64 host (WSL 2 works). iOS targets need macOS with Xcode,
-the iOS SDKs and the Metal compiler. Allow space for a ~30 GB checkout and ~10 GB of
-build output per target.
+Android and wasm32 targets need a Linux x64 host (WSL 2 works). iOS targets need macOS with
+Xcode, the iOS SDKs and the Metal compiler. Windows targets need Windows. Allow space for a
+~30 GB checkout and ~10 GB of build output per target.
 
 ```sh
 ./build.sh sync                 # depot_tools, flutter/flutter at REVISION, gclient sync
-./build.sh build                # all Android targets on Linux or all iOS targets on macOS
+./build.sh build                # the host's default targets (Android, iOS or Windows)
 ./build.sh build arm64-v8a      # one Android ABI
 ./build.sh build ios-arm64      # one iOS device build
 ./build.sh build ios-simulator-arm64  # one Apple silicon simulator build
+./build.sh build windows-arm64  # one Windows build
+./build.sh sync wasm32          # also fetch Emscripten; skip Android and Fuchsia dependencies
+./build.sh build wasm32         # the web build
 ./build.sh all                  # sync + build
 ```
+
+### Windows
+
+Run `build.sh` from Git Bash. It uses the installed Visual Studio and Windows SDK instead of
+Google's toolchain package (`DEPOT_TOOLS_WIN_TOOLCHAIN=0`) and depot_tools' Python. It needs:
+
+- Visual Studio 2022 or 2026 (Build Tools are enough) with the C++ x64/x86 build tools, and the
+  ARM64 build tools for `windows-arm64`. The newest installation with the x64 tools is used;
+  set `GYP_MSVS_VERSION` and `vs<version>_install` to pick another.
+- A Windows 10 or 11 SDK with the Debugging Tools for Windows (the engine copies
+  `dbghelp.dll`). Without the pinned 10.0.22621.0, the newest installed SDK is used; set
+  `WINDOWS_SDK_VERSION` to pick another ([`windows-toolchain.patch`](patches/windows-toolchain.patch)).
+- Long paths enabled in Windows (`LongPathsEnabled`). The script makes its git calls use long
+  paths and LF line endings without changing the global git configuration.
+- ~70 GB for the checkout and both targets. Put `IMPELLER_SDK_WORK` on a large disk:
+
+```sh
+IMPELLER_SDK_WORK=D:/impeller-sdk-work ./build.sh all
+```
+
+### wasm32 in WSL
+
+The web build runs on Linux. On Windows, use a WSL 2 distribution and keep the checkout in its
+own file system (not under `/mnt`), which is much faster:
+
+```powershell
+wsl --install Ubuntu-24.04 --name impeller-wasm --location D:\wsl\impeller-wasm
+```
+
+```sh
+apt-get install -y git curl python3 xz-utils unzip zip pkg-config lsb-release file bzip2
+cd /mnt/d/minion/impeller-sdk    # this repository, through the Windows mount
+IMPELLER_SDK_WORK=$HOME/impeller-sdk-work ./build.sh all wasm32
+```
+
+`sync wasm32` sets `download_emsdk` so that gclient fetches and activates the engine's pinned
+Emscripten under `engine/src/flutter/prebuilts/emsdk`. A sync for wasm32 alone also skips the
+Android and Fuchsia dependencies (~13 GB in total). The zip is written to `out/` of this
+repository.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -174,28 +265,67 @@ build output per target.
 | `MINION_RELEASE` | `RELEASE` | `<n>` written into `MINION.md` |
 | `JOBS` | host CPU count | ninja parallelism |
 
-`build` resets the flutter checkout to `REVISION` before applying the patch, so it can be rerun
-after editing the patch; ninja only recompiles what changed. Both platforms build
-`flutter/impeller/toolkit/interop:sdk`. Android uses Flutter's `--android --android-cpu=<cpu> --no-lto`
-configuration. iOS uses `--ios`, adding `--simulator --simulator-cpu=<cpu>` for simulator builds.
+`build` resets the flutter checkout to `REVISION` before applying the patches, so it can be rerun
+after editing a patch; ninja only recompiles what changed. Every target builds
+`flutter/impeller/toolkit/interop:sdk`:
+
+| Target | Flutter configuration |
+| --- | --- |
+| Android | `--android --android-cpu=<cpu> --no-lto` |
+| iOS | `--ios`, adding `--simulator --simulator-cpu=<cpu>` for simulator builds |
+| Windows | `--runtime-mode release`, adding `--windows-cpu arm64` for arm64 (Flutter's `windows_host_engine` and `windows_arm_host_engine` builders), `--no-lto` |
+| wasm32 | `--wasm --runtime-mode release`; ninja target `impeller_sdk` |
+
+The wasm32 SDK builds in its own Emscripten toolchain, `//build/toolchain/wasm:impeller_sdk`
+([`wasm.patch`](patches/wasm.patch)). It compiles with `-pthread` and `-sSUPPORT_LONGJMP=wasm`,
+turns off LTO, builds fml's ICU loader (`fml_wasm_icu`, off upstream on wasm) and loads only the targets the
+SDK needs; in the default wasm toolchain, the interop and renderer tests would pull in the Dart
+runtime, which does not build for WebAssembly.
+
+### Patches
+
+[`patches/`](patches) holds one patch per change, applied to the flutter checkout in this order:
+
+| Patch | Change |
+| --- | --- |
+| `windows-toolchain` | Select an installed Windows SDK (`WINDOWS_SDK_VERSION`) |
+| `interop` | Typography, Vulkan surfaces, offscreen passes and the runtime stage compiler (extension levels 1–8) |
+| `vulkan-pixel-writer` | Write uploads directly into Vulkan staging memory |
+| `canvas-atlas` | Ordered texture atlas drawing |
+| `live-backdrop` | Material stages from the live backdrop |
+| `native-view-sync` | Android hardware buffer presents in window transactions |
+| `khr-deferred-allocation` | Allocate KHR swapchain buffers on first acquire |
+| `external-texture` | Direct3D 11 texture import and surface readback (extension level 9) |
+| `wasm` | The wasm32 target: GLSL ES 3.00 shaders on WebGL 2, `-pthread`, wasm setjmp, no LTO, the static SDK zip |
+| `desktop-memory` | On Windows, build uncommon pipelines on first use, request the minimum KHR swapchain images and start with a smaller glyph atlas and smaller frame buffers |
+| `gles-runtime-stage` | Compile Minion runtime effects for OpenGL ES (`ImpellerFragmentProgramCompileGLESNew`), visit their tightly packed inputs, and let live backdrops use GLES stages (extension level 10) |
+| `hdr-output` | `kImpellerPixelFormatRGBA16Float`, RGBA16F Vulkan offscreen surfaces, extended-range scRGB Vulkan swapchains (`VK_EXT_swapchain_colorspace`) and RGBA16F GLES layers under an RGBA16F default framebuffer (extension level 11) |
+| `nested-text` | Collect glyphs with the transform a nested display list is drawn with after `ImpellerDisplayListBuilderResetTransform`, so that its text is not left out |
+
+`glslang-compact-instructions` applies to the separate glslang checkout.
 
 ### GitHub Actions
 
-Run the **Build** workflow manually to upload one artifact per target. Select `skip_ios` for an
-Android-only run. Select `release` to publish the built SDK zips and a `SHA256SUMS` file under
-`<revision>-minion.<n>`. Use `runner` to select the Linux runner for Android and `ios_runner`
-to select the macOS runner when building iOS.
+Run the **Build** workflow manually to upload one artifact per target: the Android ABIs and
+`wasm32` on `runner` (Linux), the iOS targets on `ios_runner` (macOS) and the Windows targets on
+`windows_runner`. Each job checks the extension level and the exported functions of its SDK; the
+wasm32 job also links the archive into a pthread module. Select `skip_ios` for a test run
+without iOS. Select `release` to publish the SDK zips of all four platforms and a `SHA256SUMS`
+file under `<revision>-minion.<n>`; the release needs every job to succeed.
 [`build.yml`](.github/workflows/build.yml)
 
-## Changing the patch
+## Changing a patch
 
-1. Edit the interop sources or SDK build rules in the synced Flutter checkout. From this
-   repository, regenerate the patch with
-   `git -C "${IMPELLER_SDK_WORK:-$HOME/impeller-sdk-work}/flutter" diff > patches/interop.patch`.
-2. Bump `IMPELLER_MINION_EXTENSIONS` in the patched header when the API changes, and `RELEASE`
+1. Apply the patches before the one to change with `build.sh`, or by hand in the order above,
+   and stage the result in the synced checkout with `git add -A`.
+2. Apply the patch to change, edit the interop sources or SDK build rules, then regenerate it
+   from this repository with
+   `git -C "${IMPELLER_SDK_WORK:-$HOME/impeller-sdk-work}/flutter" diff > patches/<name>.patch`.
+   The patches after it must still apply.
+3. Bump `IMPELLER_MINION_EXTENSIONS` in the patched header when the API changes, and `RELEASE`
    for every new release on the same engine revision.
-3. Moving to a new engine revision means updating `REVISION`, resetting `RELEASE` to `1` and
-   rebasing the patch.
+4. Moving to a new engine revision means updating `REVISION`, resetting `RELEASE` to `1` and
+   rebasing the patches.
 
 ## License
 

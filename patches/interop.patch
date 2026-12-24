@@ -439,10 +439,24 @@ index 7aa35f2..8ca01a2 100644
    // |SwapchainVK|
    ~AHBSwapchainVK() override;
 diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
-index f0c4c16..daef7a9 100644
+index f0c4c16..221c53c 100644
 --- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
 +++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
-@@ -529,7 +529,7 @@ bool KHRSwapchainImplVK::Present(
+@@ -186,6 +186,13 @@ KHRSwapchainImplVK::KHRSwapchainImplVK(const std::shared_ptr<Context>& context,
+                      ? surface_caps.minImageCount + 1u
+                      : surface_caps.maxImageCount  // max zero means no limit
+       );
++#if defined(__ANDROID__)
++  // Android can report a deep FIFO for a BLAST-backed window. Keep the
++  // existing extra image on shallower queues, where it can help pacing.
++  if (surface_caps.minImageCount >= 7u) {
++    swapchain_info.minImageCount = surface_caps.minImageCount;
++  }
++#endif
+   swapchain_info.imageArrayLayers = 1u;
+   // Swapchain images are primarily used as color attachments (via resolve) or
+   // input attachments.
+@@ -529,7 +536,7 @@ bool KHRSwapchainImplVK::Present(
        break;
      default:
        VALIDATION_LOG << "Could not present queue: " << vk::to_string(result);
@@ -566,22 +580,23 @@ index 6c52b0b..0860415 100644
    /// @brief      Encodes the updated background color of the surface control.
    ///             The update will not be committed till the call to `Apply`
 diff --git a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
-index dddfeef..8ea5161 100644
+index dddfeef..c05fefb 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
 +++ b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
-@@ -93,6 +93,11 @@ impeller_component("interop") {
+@@ -93,6 +93,12 @@ impeller_component("interop") {
      ":interop_base",
      "backend",
    ]
 +
-+  if (is_android) {
++  # The runtime stage compiler for Vulkan targets. Apple targets use Metal.
++  if (impeller_enable_vulkan && !is_apple) {
 +    defines = [ "IMPELLER_MINION_RUNTIME_COMPILER=1" ]
 +    deps = [ "../../compiler:compiler_lib" ]
 +  }
  }
  
  impeller_component("shared_library") {
-@@ -199,10 +204,10 @@ zip_bundle("sdk") {
+@@ -199,10 +205,10 @@ zip_bundle("sdk") {
  
    output = "${zip_out_dir}/impeller_sdk.zip"
  
@@ -596,7 +611,7 @@ index dddfeef..8ea5161 100644
    if (is_linux || is_mac || is_win) {
      deps += [ "//flutter/impeller/compiler:impellerc" ]
    }
-@@ -261,7 +266,7 @@ zip_bundle("sdk") {
+@@ -261,7 +267,7 @@ zip_bundle("sdk") {
      ]
    }
  
@@ -909,17 +924,22 @@ index 9140dd2..f752cce 100644
  
  #endif  // FLUTTER_IMPELLER_TOOLKIT_INTEROP_FORMATS_H_
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-index 601df5c..5a3048b 100644
+index 601df5c..8286a33 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
-@@ -10,9 +10,20 @@
+@@ -10,9 +10,25 @@
  
  #include "flutter/fml/mapping.h"
  #include "impeller/base/validation.h"
 +#if defined(IMPELLER_MINION_RUNTIME_COMPILER)
++#include "flutter/fml/build_config.h"
++#if FML_OS_WIN
++#include <windows.h>
++#else
 +#include <fcntl.h>
 +#include <sys/file.h>
 +#include <sys/stat.h>
++#endif
 +
 +#include <cstring>
 +#include <vector>
@@ -935,16 +955,16 @@ index 601df5c..5a3048b 100644
  #include "impeller/renderer/context.h"
  #include "impeller/toolkit/interop/color_filter.h"
  #include "impeller/toolkit/interop/color_source.h"
-@@ -36,6 +47,8 @@
+@@ -36,6 +52,8 @@
  #include "impeller/toolkit/interop/typography_context.h"
-
+ 
  #if IMPELLER_ENABLE_OPENGLES
 +#include "impeller/renderer/backend/gles/context_gles.h"
 +#include "impeller/renderer/backend/gles/texture_gles.h"
  #include "impeller/toolkit/interop/backend/gles/context_gles.h"
  #include "impeller/toolkit/interop/backend/gles/surface_gles.h"
  #endif  // IMPELLER_ENABLE_OPENGLES
-@@ -46,11 +59,53 @@
+@@ -46,11 +64,53 @@
  #endif  // IMPELLER_ENABLE_METAL
  
  #if IMPELLER_ENABLE_VULKAN
@@ -998,7 +1018,7 @@ index 601df5c..5a3048b 100644
  namespace impeller::interop {
  
  #define DEFINE_PEER_GETTER(cxx_type, c_type)    \
-@@ -75,7 +130,9 @@ DEFINE_PEER_GETTER(ParagraphStyle, ImpellerParagraphStyle);
+@@ -75,7 +135,9 @@ DEFINE_PEER_GETTER(ParagraphStyle, ImpellerParagraphStyle);
  DEFINE_PEER_GETTER(Path, ImpellerPath);
  DEFINE_PEER_GETTER(PathBuilder, ImpellerPathBuilder);
  DEFINE_PEER_GETTER(Surface, ImpellerSurface);
@@ -1008,7 +1028,7 @@ index 601df5c..5a3048b 100644
  DEFINE_PEER_GETTER(Texture, ImpellerTexture);
  DEFINE_PEER_GETTER(TypographyContext, ImpellerTypographyContext);
  
-@@ -151,11 +208,21 @@ ImpellerContextCreateMetalNew(uint32_t version) {
+@@ -151,11 +213,21 @@ ImpellerContextCreateMetalNew(uint32_t version) {
  IMPELLER_EXTERN_C ImpellerContext
  ImpellerContextCreateVulkanNew(uint32_t version,
                                 const ImpellerContextVulkanSettings* settings) {
@@ -1031,7 +1051,7 @@ index 601df5c..5a3048b 100644
    if (!context || !context->IsValid()) {
      VALIDATION_LOG << "Could not create valid context.";
      return nullptr;
-@@ -177,6 +244,20 @@ void ImpellerContextRelease(ImpellerContext context) {
+@@ -177,6 +249,20 @@ void ImpellerContextRelease(ImpellerContext context) {
    ObjectBase::SafeRelease(context);
  }
  
@@ -1052,7 +1072,7 @@ index 601df5c..5a3048b 100644
  IMPELLER_EXTERN_C
  bool ImpellerContextGetVulkanInfo(ImpellerContext IMPELLER_NONNULL context,
                                    ImpellerContextVulkanInfo* out_vulkan_info) {
-@@ -189,7 +270,7 @@ bool ImpellerContextGetVulkanInfo(ImpellerContext IMPELLER_NONNULL context,
+@@ -189,7 +275,7 @@ bool ImpellerContextGetVulkanInfo(ImpellerContext IMPELLER_NONNULL context,
        ->GetInfo(*out_vulkan_info);
  #else   // IMPELLER_ENABLE_VULKAN
    VALIDATION_LOG << "Vulkan not available.";
@@ -1061,7 +1081,7 @@ index 601df5c..5a3048b 100644
  #endif  // IMPELLER_ENABLE_VULKAN
  }
  
-@@ -198,17 +279,60 @@ ImpellerVulkanSwapchain ImpellerVulkanSwapchainCreateNew(
+@@ -198,17 +284,60 @@ ImpellerVulkanSwapchain ImpellerVulkanSwapchainCreateNew(
      ImpellerContext context,
      void* vulkan_surface_khr) {
  #if IMPELLER_ENABLE_VULKAN
@@ -1127,7 +1147,7 @@ index 601df5c..5a3048b 100644
  IMPELLER_EXTERN_C
  void ImpellerVulkanSwapchainRetain(ImpellerVulkanSwapchain swapchain) {
    ObjectBase::SafeRetain(swapchain);
-@@ -222,7 +346,11 @@ void ImpellerVulkanSwapchainRelease(ImpellerVulkanSwapchain swapchain) {
+@@ -222,7 +351,11 @@ void ImpellerVulkanSwapchainRelease(ImpellerVulkanSwapchain swapchain) {
  IMPELLER_EXTERN_C
  ImpellerSurface ImpellerVulkanSwapchainAcquireNextSurfaceNew(
      ImpellerVulkanSwapchain swapchain) {
@@ -1139,7 +1159,7 @@ index 601df5c..5a3048b 100644
  }
  
  IMPELLER_EXTERN_C ImpellerDisplayListBuilder
-@@ -643,6 +771,7 @@ ImpellerTexture ImpellerTextureCreateWithOpenGLTextureHandleNew(
+@@ -643,6 +776,7 @@ ImpellerTexture ImpellerTextureCreateWithOpenGLTextureHandleNew(
      ImpellerContext context,
      const ImpellerTextureDescriptor* descriptor,
      uint64_t external_gl_handle) {
@@ -1147,7 +1167,7 @@ index 601df5c..5a3048b 100644
    auto impeller_context = GetPeer(context)->GetContext();
    if (impeller_context->GetBackendType() !=
        impeller::Context::BackendType::kOpenGLES) {
-@@ -675,6 +804,10 @@ ImpellerTexture ImpellerTextureCreateWithOpenGLTextureHandleNew(
+@@ -675,6 +809,10 @@ ImpellerTexture ImpellerTextureCreateWithOpenGLTextureHandleNew(
    return Create<Texture>(impeller::Context::BackendType::kOpenGLES,
                           std::move(texture))
        .Leak();
@@ -1156,17 +1176,17 @@ index 601df5c..5a3048b 100644
 +  return nullptr;
 +#endif  // IMPELLER_ENABLE_OPENGLES
  }
-
+ 
  IMPELLER_EXTERN_C
-@@ -689,6 +822,7 @@ void ImpellerTextureRelease(ImpellerTexture texture) {
-
+@@ -689,6 +827,7 @@ void ImpellerTextureRelease(ImpellerTexture texture) {
+ 
  IMPELLER_EXTERN_C
  uint64_t ImpellerTextureGetOpenGLHandle(ImpellerTexture texture) {
 +#if IMPELLER_ENABLE_OPENGLES
    auto interop_texture = GetPeer(texture);
    if (interop_texture->GetBackendType() !=
        impeller::Context::BackendType::kOpenGLES) {
-@@ -698,6 +832,10 @@ uint64_t ImpellerTextureGetOpenGLHandle(ImpellerTexture texture) {
+@@ -698,6 +837,10 @@ uint64_t ImpellerTextureGetOpenGLHandle(ImpellerTexture texture) {
    return TextureGLES::Cast(*interop_texture->GetTexture())
        .GetGLHandle()
        .value_or(0u);
@@ -1175,9 +1195,9 @@ index 601df5c..5a3048b 100644
 +  return 0u;
 +#endif  // IMPELLER_ENABLE_OPENGLES
  }
-
+ 
  IMPELLER_EXTERN_C
-@@ -728,6 +866,15 @@ void ImpellerDisplayListBuilderDrawDisplayList(
+@@ -728,6 +871,15 @@ void ImpellerDisplayListBuilderDrawDisplayList(
    GetPeer(builder)->DrawDisplayList(*GetPeer(display_list), opacity);
  }
  
@@ -1193,7 +1213,7 @@ index 601df5c..5a3048b 100644
  IMPELLER_EXTERN_C
  ImpellerSurface ImpellerSurfaceCreateWrappedFBONew(ImpellerContext context,
                                                     uint64_t fbo,
-@@ -780,6 +927,46 @@ bool ImpellerSurfaceDrawDisplayList(ImpellerSurface surface,
+@@ -780,6 +932,46 @@ bool ImpellerSurfaceDrawDisplayList(ImpellerSurface surface,
    return GetPeer(surface)->DrawDisplayList(*GetPeer(display_list));
  }
  
@@ -1240,7 +1260,7 @@ index 601df5c..5a3048b 100644
  IMPELLER_EXTERN_C
  bool ImpellerSurfacePresent(ImpellerSurface surface) {
    return GetPeer(surface)->Present();
-@@ -1231,6 +1418,64 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle paragraph_style,
+@@ -1231,6 +1423,64 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle paragraph_style,
    GetPeer(paragraph_style)->SetEllipsis(ReadString(ellipsis));
  }
  
@@ -1305,7 +1325,7 @@ index 601df5c..5a3048b 100644
  IMPELLER_EXTERN_C
  void ImpellerDisplayListBuilderDrawParagraph(ImpellerDisplayListBuilder builder,
                                               ImpellerParagraph paragraph,
-@@ -1310,6 +1555,13 @@ ImpellerParagraph ImpellerParagraphBuilderBuildParagraphNew(
+@@ -1310,6 +1560,13 @@ ImpellerParagraph ImpellerParagraphBuilderBuildParagraphNew(
    return GetPeer(paragraph_builder)->Build(width).Leak();
  }
  
@@ -1319,7 +1339,7 @@ index 601df5c..5a3048b 100644
  IMPELLER_EXTERN_C
  void ImpellerParagraphRetain(ImpellerParagraph paragraph) {
    ObjectBase::SafeRetain(paragraph);
-@@ -1367,6 +1619,37 @@ void ImpellerParagraphGetWordBoundary(ImpellerParagraph paragraph,
+@@ -1367,6 +1624,37 @@ void ImpellerParagraphGetWordBoundary(ImpellerParagraph paragraph,
    *out_range = GetPeer(paragraph)->GetWordBoundary(code_unit_index);
  }
  
@@ -1357,7 +1377,7 @@ index 601df5c..5a3048b 100644
  IMPELLER_EXTERN_C
  ImpellerTypographyContext ImpellerTypographyContextNew() {
    auto context = Create<TypographyContext>();
-@@ -1592,6 +1875,238 @@ ImpellerFragmentProgram ImpellerFragmentProgramNew(
+@@ -1592,6 +1880,263 @@ ImpellerFragmentProgram ImpellerFragmentProgramNew(
    return program.Leak();
  }
  
@@ -1392,8 +1412,13 @@ index 601df5c..5a3048b 100644
 +    if (root.is_valid()) {
 +      constexpr char kDirectory[] = "minion-runtime-stages-v1";
 +      // Open the directory even if another worker created it concurrently.
++#if FML_OS_WIN
++      directory_ = fml::OpenDirectory(root, kDirectory, true,
++                                      fml::FilePermission::kRead);
++#else
 +      mkdirat(root.get(), kDirectory, S_IRWXU);
 +      directory_ = fml::OpenDirectoryReadOnly(root, kDirectory);
++#endif
 +      slot_ = std::to_string(StageCacheHash(source, length) % kStageCacheSlots);
 +    }
 +  }
@@ -1438,10 +1463,7 @@ index 601df5c..5a3048b 100644
 +    std::memcpy(bytes.data() + offset, stage.GetMapping(), stage.GetSize());
 +    // Flutter's atomic writer uses a fixed temporary name per slot. Serialize
 +    // the write across workers and app processes while compilation stays parallel.
-+    fml::UniqueFD lock(FML_HANDLE_EINTR(openat(directory_.get(), "write.lock",
-+                                              O_CREAT | O_RDWR | O_CLOEXEC,
-+                                              S_IRUSR | S_IWUSR)));
-+    if (lock.is_valid() && FML_HANDLE_EINTR(flock(lock.get(), LOCK_EX)) == 0) {
++    if (const auto lock = LockWrites(); lock.is_valid()) {
 +      fml::WriteAtomically(directory_, slot_.c_str(),
 +                           fml::DataMapping(std::move(bytes)));
 +    }
@@ -1452,6 +1474,29 @@ index 601df5c..5a3048b 100644
 +    uint64_t source_length;
 +    uint64_t stage_hash;
 +  };
++
++  // Returns the locked file, or an invalid one. Closing it releases the lock.
++  fml::UniqueFD LockWrites() const {
++#if FML_OS_WIN
++    // kRead shares the file so that LockFileEx waits like flock.
++    auto lock = fml::OpenFile(directory_, "write.lock", true,
++                              fml::FilePermission::kRead);
++    OVERLAPPED whole_file = {};
++    if (!lock.is_valid() ||
++        !::LockFileEx(lock.get(), LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD,
++                      MAXDWORD, &whole_file)) {
++      return {};
++    }
++#else
++    fml::UniqueFD lock(FML_HANDLE_EINTR(openat(directory_.get(), "write.lock",
++                                              O_CREAT | O_RDWR | O_CLOEXEC,
++                                              S_IRUSR | S_IWUSR)));
++    if (!lock.is_valid() || FML_HANDLE_EINTR(flock(lock.get(), LOCK_EX)) != 0) {
++      return {};
++    }
++#endif
++    return lock;
++  }
 +
 +  const uint8_t* source_;
 +  size_t length_;
@@ -1597,7 +1642,7 @@ index 601df5c..5a3048b 100644
  void ImpellerFragmentProgramRetain(ImpellerFragmentProgram fragment_program) {
    ObjectBase::SafeRetain(fragment_program);
 diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
-index 440f83a..57dbc46 100644
+index 440f83a..9084cc8 100644
 --- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
 +++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
 @@ -85,6 +85,14 @@ IMPELLER_EXTERN_C_BEGIN
@@ -1834,7 +1879,7 @@ index 440f83a..57dbc46 100644
  //------------------------------------------------------------------------------
  /// @brief      Present the surface to the underlying window system.
  ///
-@@ -1426,6 +1593,80 @@ IMPELLER_NODISCARD ImpellerFragmentProgram IMPELLER_NULLABLE
+@@ -1426,6 +1593,81 @@ IMPELLER_NODISCARD ImpellerFragmentProgram IMPELLER_NULLABLE
  ImpellerFragmentProgramNew(const ImpellerMapping* IMPELLER_NONNULL data,
                             void* IMPELLER_NULLABLE data_release_user_data);
  
@@ -1851,7 +1896,8 @@ index 440f83a..57dbc46 100644
 +/// @brief      Compile a self-contained Vulkan runtime effect from GLSL.
 +///             This CPU operation does not need a context or a render thread.
 +///             The source is borrowed only for the duration of the call.
-+///             Android SDK builds include the compiler.
++///             SDK builds for Vulkan targets (Android, Windows, Linux)
++///             include the compiler. Apple builds do not.
 +///
 +/// @return     A new fragment program reference, or NULL on failure.
 +IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerFragmentProgram IMPELLER_NULLABLE
@@ -1915,7 +1961,7 @@ index 440f83a..57dbc46 100644
  //------------------------------------------------------------------------------
  /// @brief      Retain a strong reference to the object. The object can be NULL
  ///             in which case this method is a no-op.
-@@ -2586,6 +2827,110 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle IMPELLER_NONNULL
+@@ -2586,6 +2828,110 @@ void ImpellerParagraphStyleSetEllipsis(ImpellerParagraphStyle IMPELLER_NONNULL
                                             paragraph_style,
                                         const char* IMPELLER_NULLABLE ellipsis);
  
@@ -2026,7 +2072,7 @@ index 440f83a..57dbc46 100644
  //------------------------------------------------------------------------------
  // Paragraph Builder
  //------------------------------------------------------------------------------
-@@ -2684,6 +3029,20 @@ ImpellerParagraphBuilderBuildParagraphNew(
+@@ -2684,6 +3030,20 @@ ImpellerParagraphBuilderBuildParagraphNew(
      ImpellerParagraphBuilder IMPELLER_NONNULL paragraph_builder,
      float width);
  
@@ -2047,7 +2093,7 @@ index 440f83a..57dbc46 100644
  //------------------------------------------------------------------------------
  // Paragraph
  //------------------------------------------------------------------------------
-@@ -2814,6 +3173,49 @@ void ImpellerParagraphGetWordBoundary(
+@@ -2814,6 +3174,49 @@ void ImpellerParagraphGetWordBoundary(
      size_t code_unit_index,
      ImpellerRange* IMPELLER_NONNULL out_range);
  

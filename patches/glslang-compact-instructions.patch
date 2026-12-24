@@ -1,0 +1,82 @@
+diff --git a/SPIRV/disassemble.cpp b/SPIRV/disassemble.cpp
+index 8045e50..79a6934 100644
+--- a/SPIRV/disassemble.cpp
++++ b/SPIRV/disassemble.cpp
+@@ -185,17 +185,18 @@ void SpirvStream::processInstructions()
+ 
+         // Base for computing number of operands; will be updated as more is learned
+         unsigned numOperands = wordCount - 1;
++        const auto& instruction = GetInstructionParameters(enumCast(opCode));
+ 
+         // Type <id>
+         Id typeId = 0;
+-        if (InstructionDesc[enumCast(opCode)].hasType()) {
++        if (instruction.hasType()) {
+             typeId = stream[word++];
+             --numOperands;
+         }
+ 
+         // Result <id>
+         Id resultId = 0;
+-        if (InstructionDesc[enumCast(opCode)].hasResult()) {
++        if (instruction.hasResult()) {
+             resultId = stream[word++];
+             --numOperands;
+ 
+@@ -476,9 +477,10 @@ void SpirvStream::disassembleInstruction(Id resultId, Id /*typeId*/, Op opCode,
+     }
+ 
+     // Handle all the parameterized operands
+-    for (int op = 0; op < InstructionDesc[enumCast(opCode)].operands.getNum() && numOperands > 0; ++op) {
++    const auto& operands = GetInstructionParameters(enumCast(opCode)).operands;
++    for (int op = 0; op < operands.getNum() && numOperands > 0; ++op) {
+         out << " ";
+-        OperandClass operandClass = InstructionDesc[enumCast(opCode)].operands.getClass(op);
++        OperandClass operandClass = operands.getClass(op);
+         switch (operandClass) {
+         case OperandId:
+         case OperandScope:
+diff --git a/SPIRV/doc.cpp b/SPIRV/doc.cpp
+index 4a9e77d..85204d2 100644
+--- a/SPIRV/doc.cpp
++++ b/SPIRV/doc.cpp
+@@ -47,6 +47,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <algorithm>
++#include <map>
+ #include <mutex>
+ 
+ namespace spv {
+@@ -1804,7 +1805,17 @@ const char* OpcodeString(int op)
+ 
+ // The set of objects that hold all the instruction/operand
+ // parameterization information.
+-InstructionParameters InstructionDesc[OpCodeMask + 1];
++// Only disassembly uses these descriptors. Populate the defined opcodes in
++// Parameterize() instead of constructing 65,536 entries at library load.
++static std::map<unsigned, InstructionParameters> InstructionDesc;
++
++const InstructionParameters& GetInstructionParameters(unsigned opcode)
++{
++    static const InstructionParameters defaults;
++    auto found = InstructionDesc.find(opcode);
++    return found == InstructionDesc.end() ? defaults : found->second;
++}
++
+ OperandParameters ExecutionModeOperands[ExecutionModeCeiling];
+ OperandParameters DecorationOperands[DecorationCeiling];
+ 
+diff --git a/SPIRV/doc.h b/SPIRV/doc.h
+index c818308..cab6417 100644
+--- a/SPIRV/doc.h
++++ b/SPIRV/doc.h
+@@ -247,7 +247,7 @@ protected:
+ 
+ // The set of objects that hold all the instruction/operand
+ // parameterization information.
+-extern InstructionParameters InstructionDesc[];
++const InstructionParameters& GetInstructionParameters(unsigned opcode);
+ 
+ // These hold definitions of the enumerants used for operands
+ extern EnumDefinition OperandClassParams[];

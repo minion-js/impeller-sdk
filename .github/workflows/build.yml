@@ -4,34 +4,80 @@ on:
     workflow_dispatch:
         inputs:
             release:
-                description: Create or update the <revision>-minion.<n> release with the SDKs
+                description: Create or update the <revision>-minion.<n> release with the SDKs of every platform
                 type: boolean
                 default: false
             runner:
-                description: Android runner label (a larger Linux x64 runner builds much faster)
+                description: Linux runner label for Android and wasm (a larger x64 runner builds much faster)
                 type: string
                 default: ubuntu-latest
             skip_ios:
-                description: Skip iOS builds (build and optionally publish Android SDKs only)
+                description: Skip iOS builds (test runs only; a release needs every platform)
                 type: boolean
                 default: false
             ios_runner:
                 description: iOS runner label (macOS with Xcode)
                 type: string
                 default: macos-15
+            windows_runner:
+                description: Windows runner label (Visual Studio with the x64 and ARM64 C++ tools)
+                type: string
+                default: windows-latest
+            targets:
+                description: >-
+                    Comma-separated targets to build, for example windows-x64,android-arm64-v8a,wasm32
+                    (test runs only; empty builds every target and a release needs every platform)
+                type: string
+                default: ''
 
 permissions:
     contents: read
 
 jobs:
+    # Narrows each platform's matrix to the requested targets.
+    plan:
+        runs-on: ubuntu-latest
+        outputs:
+            android: ${{ steps.plan.outputs.android }}
+            ios: ${{ steps.plan.outputs.ios }}
+            windows: ${{ steps.plan.outputs.windows }}
+            wasm: ${{ steps.plan.outputs.wasm }}
+        steps:
+            - id: plan
+              env:
+                  TARGETS: ${{ inputs.targets }}
+                  SKIP_IOS: ${{ inputs.skip_ios }}
+              run: |
+                  pick() {
+                      local name=$1 prefix=$2 json= item
+                      shift 2
+                      for item in "$@"; do
+                          if [[ -z ${TARGETS// /} ]] || [[ ,${TARGETS// /}, == *,$prefix$item,* ]]; then
+                              json+=${json:+,}\"$item\"
+                          fi
+                      done
+                      echo "$name=[$json]" >> "$GITHUB_OUTPUT"
+                  }
+                  pick android android- arm64-v8a armeabi-v7a x86_64
+                  if [[ $SKIP_IOS == true ]]; then
+                      echo "ios=[]" >> "$GITHUB_OUTPUT"
+                  else
+                      pick ios '' ios-arm64 ios-simulator-arm64 ios-simulator-x86_64
+                  fi
+                  pick windows '' windows-x64 windows-arm64
+                  pick wasm '' wasm32
+                  cat "$GITHUB_OUTPUT"
+
     build:
+        needs: plan
+        if: ${{ needs.plan.outputs.android != '[]' }}
         name: ${{ matrix.abi }}
         runs-on: ${{ inputs.runner }}
         timeout-minutes: 360
         strategy:
             fail-fast: false
             matrix:
-                abi: [arm64-v8a, armeabi-v7a, x86_64]
+                abi: ${{ fromJSON(needs.plan.outputs.android) }}
         steps:
             - uses: actions/checkout@v4
 
@@ -71,14 +117,15 @@ jobs:
                   if-no-files-found: error
 
     build-ios:
-        if: ${{ !inputs.skip_ios }}
+        needs: plan
+        if: ${{ needs.plan.outputs.ios != '[]' }}
         name: ${{ matrix.target }}
         runs-on: ${{ inputs.ios_runner }}
         timeout-minutes: 360
         strategy:
             fail-fast: false
             matrix:
-                target: [ios-arm64, ios-simulator-arm64, ios-simulator-x86_64]
+                target: ${{ fromJSON(needs.plan.outputs.ios) }}
         steps:
             - uses: actions/checkout@v4
 
@@ -117,12 +164,162 @@ jobs:
                   compression-level: 0
                   if-no-files-found: error
 
+    build-windows:
+        needs: plan
+        if: ${{ needs.plan.outputs.windows != '[]' }}
+        name: ${{ matrix.target }}
+        runs-on: ${{ inputs.windows_runner }}
+        timeout-minutes: 360
+        strategy:
+            fail-fast: false
+            matrix:
+                target: ${{ fromJSON(needs.plan.outputs.windows) }}
+        defaults:
+            run:
+                # Git Bash.
+                shell: bash
+        steps:
+            # The engine checkout has paths beyond MAX_PATH.
+            - name: Enable long paths
+              shell: pwsh
+              run: |
+                  Set-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem `
+                      -Name LongPathsEnabled -Value 1
+
+            - uses: actions/checkout@v4
+
+            # The engine checkout and one target's build output need ~45 GB.
+            - name: Pick the largest disk
+              shell: pwsh
+              run: |
+                  $drive = Get-PSDrive -PSProvider FileSystem |
+                      Where-Object { $null -ne $_.Free } |
+                      Sort-Object Free -Descending |
+                      Select-Object -First 1
+                  $work = Join-Path $drive.Root 'impeller-sdk-work'
+                  New-Item -ItemType Directory -Force $work | Out-Null
+                  "IMPELLER_SDK_WORK=$work" >> $env:GITHUB_ENV
+                  Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+            - name: Sync
+              run: ./build.sh sync
+
+            - name: Build
+              run: ./build.sh build ${{ matrix.target }}
+
+            - name: Verify the patched Windows SDK
+              env:
+                  TARGET: ${{ matrix.target }}
+              run: |
+                  python - "out/impeller-sdk-$TARGET.zip" "${TARGET#windows-}" <<'EOF'
+                  import struct
+                  import sys
+                  import zipfile
+
+                  archive, cpu = sys.argv[1:]
+                  machine = {"x64": 0x8664, "arm64": 0xAA64}[cpu]
+                  with zipfile.ZipFile(archive) as sdk:
+                      header = sdk.read("include/impeller.h").decode()
+                      assert "#define IMPELLER_MINION_EXTENSIONS 11\n" in header
+                      for name in ("lib/impeller.dll", "bin/impellerc.exe"):
+                          image = sdk.read(name)
+                          pe = struct.unpack_from("<I", image, 0x3C)[0]
+                          assert struct.unpack_from("<H", image, pe + 4)[0] == machine, name
+                      sdk.getinfo("lib/impeller.dll.lib")
+                      sdk.getinfo("lib/impeller.lib")
+                      dll = sdk.read("lib/impeller.dll")
+                      for symbol in (
+                          b"ImpellerTextureCreateVulkanExternalNew",
+                          b"ImpellerSurfaceReadPixelsNew",
+                          b"ImpellerFragmentProgramCompileVulkanNew",
+                          b"ImpellerVulkanSwapchainSetExtendedRangeNew",
+                          b"ImpellerSurfaceCreateVulkanOffscreenWithFormatNew",
+                      ):
+                          assert symbol + b"\0" in dll, symbol
+                  print(f"{archive}: {cpu}, extension level 11")
+                  EOF
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: impeller-sdk-${{ matrix.target }}
+                  path: out/impeller-sdk-${{ matrix.target }}.zip
+                  compression-level: 0
+                  if-no-files-found: error
+
+    build-wasm:
+        needs: plan
+        if: ${{ needs.plan.outputs.wasm != '[]' }}
+        name: wasm32
+        runs-on: ${{ inputs.runner }}
+        timeout-minutes: 360
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Free disk space
+              run: |
+                  sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+                      /usr/local/share/powershell /usr/local/share/chromium /usr/local/lib/node_modules
+                  sudo docker image prune --all --force || true
+                  sudo apt-get clean
+                  df -h
+
+            - name: Pick the largest disk
+              run: |
+                  work=$HOME/impeller-sdk-work
+
+                  if [[ -d /mnt ]] && (( $(df --output=avail /mnt | tail -1) > $(df --output=avail / | tail -1) )); then
+                      sudo mkdir -p /mnt/impeller-sdk-work
+                      sudo chown "$USER" /mnt/impeller-sdk-work
+                      work=/mnt/impeller-sdk-work
+                  fi
+
+                  echo "IMPELLER_SDK_WORK=$work" >> "$GITHUB_ENV"
+
+            # wasm32 also fetches the engine's pinned Emscripten.
+            - name: Sync
+              run: ./build.sh sync wasm32
+
+            - name: Build
+              run: ./build.sh build wasm32
+
+            # Links the archive into a pthread module like the Minion web runtime does, which
+            # fails if an object was compiled without atomics.
+            - name: Verify the patched wasm SDK
+              run: |
+                  archive=out/impeller-sdk-wasm32.zip
+                  unzip -p "$archive" include/impeller.h | grep '^#define IMPELLER_MINION_EXTENSIONS 11$'
+                  sdk=$RUNNER_TEMP/impeller-sdk-wasm32
+                  unzip -q "$archive" -d "$sdk"
+                  emsdk=$IMPELLER_SDK_WORK/flutter/engine/src/flutter/prebuilts/emsdk
+                  "$emsdk/upstream/bin/llvm-nm" --defined-only "$sdk/lib/libimpeller.a" |
+                      grep ' T ImpellerSurfaceReadPixelsNew$'
+                  cat > "$RUNNER_TEMP/link.c" <<'EOF'
+                  #include "impeller.h"
+
+                  int main(void) {
+                    return ImpellerGetVersion() == IMPELLER_VERSION ? 0 : 1;
+                  }
+                  EOF
+                  "$emsdk/upstream/emscripten/emcc" --em-config "$emsdk/.emscripten" \
+                      -pthread -fwasm-exceptions -O2 -I"$sdk/include" "$RUNNER_TEMP/link.c" \
+                      "$sdk/lib/libimpeller.a" -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 \
+                      -sALLOW_MEMORY_GROWTH=1 -o "$RUNNER_TEMP/link.js"
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: impeller-sdk-wasm32
+                  path: out/impeller-sdk-wasm32.zip
+                  compression-level: 0
+                  if-no-files-found: error
+
+    # Publishes the Android, iOS, Windows and wasm SDKs together.
     release:
         if: >-
-            ${{ !cancelled() && inputs.release && needs.build.result == 'success' &&
-                (needs.build-ios.result == 'success' ||
-                 (inputs.skip_ios && needs.build-ios.result == 'skipped')) }}
-        needs: [build, build-ios]
+            ${{ !cancelled() && inputs.release && inputs.targets == '' && needs.build.result == 'success' &&
+                needs.build-ios.result == 'success' && needs.build-windows.result == 'success' &&
+                needs.build-wasm.result == 'success' }}
+        needs: [build, build-ios, build-windows, build-wasm]
         runs-on: ubuntu-latest
         permissions:
             contents: write
@@ -152,5 +349,5 @@ jobs:
                       gh release create "$tag" impeller-sdk-*.zip SHA256SUMS \
                           --target "$GITHUB_SHA" \
                           --title "$tag" \
-                          --notes "Impeller interop SDK for Android and iOS built from flutter/flutter@$revision with patches/interop.patch."
+                          --notes "Impeller interop SDK built from flutter/flutter@$revision with the Minion patches, for Android, iOS, Windows and wasm32."
                   fi

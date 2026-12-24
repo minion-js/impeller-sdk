@@ -1,0 +1,272 @@
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.cc
+index a2a48d4..955997c 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.cc
+@@ -95,6 +95,16 @@ std::optional<std::vector<std::string>> CapabilitiesVK::GetEnabledLayers()
+   return required;
+ }
+ 
++bool CapabilitiesVK::CanEnableSwapchainMaintenance() const {
++#if defined(FML_OS_ANDROID)
++  return !use_embedder_extensions_ &&
++         HasExtension(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&
++         HasExtension(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
++#else
++  return false;
++#endif
++}
++
+ std::optional<std::vector<std::string>>
+ CapabilitiesVK::GetEnabledInstanceExtensions() const {
+   std::vector<std::string> required;
+@@ -106,6 +116,10 @@ CapabilitiesVK::GetEnabledInstanceExtensions() const {
+     return std::nullopt;
+   }
+   required.push_back("VK_KHR_surface");
++  if (CanEnableSwapchainMaintenance()) {
++    required.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
++    required.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
++  }
+ 
+   auto has_wsi = false;
+   if (HasExtension("VK_MVK_macos_surface")) {
+@@ -339,6 +353,10 @@ CapabilitiesVK::GetEnabledDeviceExtensions(
+     return std::nullopt;
+   }
+ 
++  if (CanEnableSwapchainMaintenance() &&
++      exts.count(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) != 0) {
++    enabled.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
++  }
+   return enabled;
+ }
+ 
+@@ -439,9 +457,25 @@ CapabilitiesVK::GetEnabledDeviceFeatures(
+         .unlink<vk::PhysicalDeviceTextureCompressionASTCHDRFeatures>();
+   }
+ 
++  using SwapchainMaintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT;
++  const auto& extensions = enabled_extensions.value();
++  const bool maintenance_available =
++      std::find(extensions.begin(), extensions.end(),
++                VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) !=
++      extensions.end();
++  if (!maintenance_available) {
++    supported_chain.unlink<SwapchainMaintenance>();
++  }
++
+   device.getFeatures2(&supported_chain.get());
+ 
+   PhysicalDeviceFeatures required_chain;
++  if (maintenance_available) {
++    required_chain.get<SwapchainMaintenance>().swapchainMaintenance1 =
++        supported_chain.get<SwapchainMaintenance>().swapchainMaintenance1;
++  } else {
++    required_chain.unlink<SwapchainMaintenance>();
++  }
+ 
+   // Base features.
+   {
+@@ -569,6 +603,9 @@ void CapabilitiesVK::SetOffscreenFormat(PixelFormat pixel_format) const {
+ bool CapabilitiesVK::SetPhysicalDevice(
+     const vk::PhysicalDevice& device,
+     const PhysicalDeviceFeatures& enabled_features) {
++  supports_deferred_swapchain_allocation_ =
++      enabled_features.get<vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT>()
++          .swapchainMaintenance1;
+   if (HasSuitableColorFormat(device, vk::Format::eR8G8B8A8Unorm)) {
+     default_color_format_ = PixelFormat::kR8G8B8A8UNormInt;
+   } else {
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.h
+index ec151bf..e2e1bf4 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/capabilities_vk.h
+@@ -221,7 +221,8 @@ class CapabilitiesVK final : public Capabilities,
+                          vk::PhysicalDeviceSamplerYcbcrConversionFeaturesKHR,
+                          vk::PhysicalDevice16BitStorageFeatures,
+                          vk::PhysicalDeviceImageCompressionControlFeaturesEXT,
+-                         vk::PhysicalDeviceTextureCompressionASTCHDRFeatures>;
++                         vk::PhysicalDeviceTextureCompressionASTCHDRFeatures,
++                         vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT>;
+ 
+   std::optional<PhysicalDeviceFeatures> GetEnabledDeviceFeatures(
+       const vk::PhysicalDevice& physical_device) const;
+@@ -230,6 +231,10 @@ class CapabilitiesVK final : public Capabilities,
+       const vk::PhysicalDevice& physical_device,
+       const PhysicalDeviceFeatures& enabled_features);
+ 
++  bool SupportsDeferredSwapchainAllocation() const {
++    return supports_deferred_swapchain_allocation_;
++  }
++
+   const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const;
+ 
+   void SetOffscreenFormat(PixelFormat pixel_format) const;
+@@ -371,6 +376,8 @@ class CapabilitiesVK final : public Capabilities,
+   bool has_primitive_restart_ = true;
+   bool has_framebuffer_fetch_ = true;
+   bool supports_external_fence_and_semaphore_ = false;
++  bool supports_deferred_swapchain_allocation_ = false;
++  bool CanEnableSwapchainMaintenance() const;
+   bool supports_texture_compression_bc_ = false;
+   bool supports_texture_compression_etc2_ = false;
+   bool supports_texture_compression_astc_ = false;
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_image_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_image_vk.cc
+index 8b54b61..4ec026b 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_image_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_image_vk.cc
+@@ -6,10 +6,11 @@
+ 
+ namespace impeller {
+ 
+-KHRSwapchainImageVK::KHRSwapchainImageVK(TextureDescriptor desc,
+-                                         const vk::Device& device,
+-                                         vk::Image image)
+-    : TextureSourceVK(desc), image_(image) {
++KHRSwapchainImageVK::KHRSwapchainImageVK(TextureDescriptor desc, vk::Image image)
++    : TextureSourceVK(desc), image_(image) {}
++
++bool KHRSwapchainImageVK::CreateImageView(const vk::Device& device) {
++  const auto& desc = GetTextureDescriptor();
+   vk::ImageViewCreateInfo view_info;
+   view_info.image = image_;
+   view_info.viewType = vk::ImageViewType::e2D;
+@@ -22,19 +23,15 @@ KHRSwapchainImageVK::KHRSwapchainImageVK(TextureDescriptor desc,
+ 
+   auto [view_result, view] = device.createImageViewUnique(view_info);
+   if (view_result != vk::Result::eSuccess) {
+-    return;
++    return false;
+   }
+ 
+   image_view_ = std::move(view);
+-  is_valid_ = true;
++  return true;
+ }
+ 
+ KHRSwapchainImageVK::~KHRSwapchainImageVK() = default;
+ 
+-bool KHRSwapchainImageVK::IsValid() const {
+-  return is_valid_;
+-}
+-
+ // |TextureSourceVK|
+ vk::Image KHRSwapchainImageVK::GetImage() const {
+   return image_;
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_image_vk.h b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_image_vk.h
+index c3462cd..4eb9d62 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_image_vk.h
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_image_vk.h
+@@ -14,15 +14,13 @@ namespace impeller {
+ 
+ class KHRSwapchainImageVK final : public TextureSourceVK {
+  public:
+-  KHRSwapchainImageVK(TextureDescriptor desc,
+-                      const vk::Device& device,
+-                      vk::Image image);
++  KHRSwapchainImageVK(TextureDescriptor desc, vk::Image image);
++
++  bool CreateImageView(const vk::Device& device);
+ 
+   // |TextureSourceVK|
+   ~KHRSwapchainImageVK() override;
+ 
+-  bool IsValid() const;
+-
+   // |TextureSourceVK|
+   vk::Image GetImage() const override;
+ 
+@@ -39,7 +37,6 @@ class KHRSwapchainImageVK final : public TextureSourceVK {
+  private:
+   vk::Image image_ = VK_NULL_HANDLE;
+   vk::UniqueImageView image_view_ = {};
+-  bool is_valid_ = false;
+ 
+   KHRSwapchainImageVK(const KHRSwapchainImageVK&) = delete;
+ 
+diff --git a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+index 221c53c..d065755 100644
+--- a/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
++++ b/engine/src/flutter/impeller/renderer/backend/vulkan/swapchain/khr/khr_swapchain_impl_vk.cc
+@@ -209,6 +209,14 @@ KHRSwapchainImplVK::KHRSwapchainImplVK(const std::shared_ptr<Context>& context,
+   swapchain_info.imageSharingMode = vk::SharingMode::eExclusive;
+   swapchain_info.oldSwapchain = old_swapchain;
+ 
++  const bool defer_images =
++      CapabilitiesVK::Cast(*vk_context.GetCapabilities())
++          .SupportsDeferredSwapchainAllocation();
++  if (defer_images) {
++    swapchain_info.flags |=
++        vk::SwapchainCreateFlagBitsKHR::eDeferredMemoryAllocationEXT;
++  }
++
+   auto [swapchain_result, swapchain] =
+       vk_context.GetDevice().createSwapchainKHRUnique(swapchain_info);
+   if (swapchain_result != vk::Result::eSuccess) {
+@@ -234,21 +242,20 @@ KHRSwapchainImplVK::KHRSwapchainImplVK(const std::shared_ptr<Context>& context,
+   std::vector<std::shared_ptr<KHRSwapchainImageVK>> swapchain_images;
+   std::vector<vk::UniqueSemaphore> present_semaphores;
+   for (const auto& image : images) {
+-    auto swapchain_image = std::make_shared<KHRSwapchainImageVK>(
+-        texture_desc,            // texture descriptor
+-        vk_context.GetDevice(),  // device
+-        image                    // image
+-    );
+-    if (!swapchain_image->IsValid()) {
+-      VALIDATION_LOG << "Could not create swapchain image.";
+-      return;
+-    }
++    auto swapchain_image =
++        std::make_shared<KHRSwapchainImageVK>(texture_desc, image);
+     ContextVK::SetDebugName(
+-        vk_context.GetDevice(), swapchain_image->GetImage(),
++        vk_context.GetDevice(), image,
+         "SwapchainImage" + std::to_string(swapchain_images.size()));
+-    ContextVK::SetDebugName(
+-        vk_context.GetDevice(), swapchain_image->GetImageView(),
+-        "SwapchainImageView" + std::to_string(swapchain_images.size()));
++    if (!defer_images) {
++      if (!swapchain_image->CreateImageView(vk_context.GetDevice())) {
++        VALIDATION_LOG << "Could not create swapchain image view.";
++        return;
++      }
++      ContextVK::SetDebugName(
++          vk_context.GetDevice(), swapchain_image->GetImageView(),
++          "SwapchainImageView" + std::to_string(swapchain_images.size()));
++    }
+ 
+     swapchain_images.emplace_back(swapchain_image);
+ 
+@@ -278,6 +285,10 @@ KHRSwapchainImplVK::KHRSwapchainImplVK(const std::shared_ptr<Context>& context,
+   swapchain_ = std::move(swapchain);
+   transients_ = std::make_shared<SwapchainTransientsVK>(context, texture_desc,
+                                                         enable_msaa);
++  if (defer_images) {
++    FML_LOG(INFO) << "KHR swapchain defers allocation of " << images.size()
++                  << " images until acquire";
++  }
+   images_ = std::move(swapchain_images);
+   synchronizers_ = std::move(synchronizers);
+   present_semaphores_ = std::move(present_semaphores);
+@@ -415,10 +426,19 @@ KHRSwapchainImplVK::AcquireResult KHRSwapchainImplVK::AcquireNextDrawable() {
+     return KHRSwapchainImplVK::AcquireResult{};
+   }
+ 
++  auto image = images_[index];
++  if (!image->GetImageView()) {
++    // The first successful acquire binds the Android buffer to this image.
++    if (!image->CreateImageView(context.GetDevice())) {
++      VALIDATION_LOG << "Could not create acquired swapchain image view.";
++      return AcquireResult{};
++    }
++    ContextVK::SetDebugName(context.GetDevice(), image->GetImageView(),
++                            "SwapchainImageView" + std::to_string(index));
++  }
++
+   /// Record all subsequent cmd buffers as part of the current frame.
+   context.GetGPUTracer()->MarkFrameStart();
+-
+-  auto image = images_[index % images_.size()];
+   uint32_t image_index = index;
+   return AcquireResult{SurfaceVK::WrapSwapchainImage(
+       transients_,  // transients
