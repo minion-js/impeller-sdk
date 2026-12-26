@@ -1,0 +1,296 @@
+--- a/engine/src/flutter/impeller/renderer/render_target.h
++++ b/engine/src/flutter/impeller/renderer/render_target.h
+@@ -205,6 +205,14 @@
+   ///        handed out again for a new render target.
+   virtual void RemoveFromCache(const std::shared_ptr<Texture>& texture) {}
+ 
++  // Optionally bucket large backdrop targets that are changing size.
++  virtual ISize BackdropAllocationSize(ISize size) const { return size; }
++
++  // The consumer has submitted its last read of this MSAA layer in queue order.
++  virtual void RecycleSubmittedBackdropTarget(
++      const std::shared_ptr<Texture>& color,
++      const std::shared_ptr<Texture>& resolve) {}
++
+  private:
+   std::shared_ptr<Allocator> allocator_;
+ };
+--- a/engine/src/flutter/impeller/entity/render_target_cache.h
++++ b/engine/src/flutter/impeller/entity/render_target_cache.h
+@@ -68,6 +68,12 @@
+       const std::shared_ptr<Texture>& existing_depth_stencil_texture = nullptr,
+       std::optional<PixelFormat> target_pixel_format = std::nullopt) override;
+ 
++  ISize BackdropAllocationSize(ISize size) const override;
++
++  void RecycleSubmittedBackdropTarget(
++      const std::shared_ptr<Texture>& color,
++      const std::shared_ptr<Texture>& resolve) override;
++
+   // visible for testing.
+   size_t CachedTextureCount() const;
+ 
+@@ -77,6 +83,8 @@
+     uint32_t keep_alive_frame_count;
+     RenderTargetConfig config;
+     RenderTarget render_target;
++    bool backdrop_layer = false;
++    bool submitted_backdrop = false;
+   };
+ 
+   bool CacheEnabled() const;
+--- a/engine/src/flutter/impeller/entity/render_target_cache.cc
++++ b/engine/src/flutter/impeller/entity/render_target_cache.cc
+@@ -17,6 +17,7 @@
+   cache_disabled_count_ = 0;
+   for (auto& td : render_target_data_) {
+     td.used_this_frame = false;
++    td.submitted_backdrop = false;
+   }
+ }
+ 
+@@ -153,8 +154,14 @@
+   if (CacheEnabled()) {
+     for (RenderTargetData& render_target_data : render_target_data_) {
+       const RenderTargetConfig other_config = render_target_data.config;
+-      if (!render_target_data.used_this_frame && other_config == config) {
++      const bool reuse_submitted_backdrop =
++          render_target_data.submitted_backdrop && label == "Backdrop Layer" &&
++          !target_pixel_format.has_value();
++      if ((!render_target_data.used_this_frame || reuse_submitted_backdrop) &&
++          other_config == config) {
+         render_target_data.used_this_frame = true;
++        render_target_data.backdrop_layer = label == "Backdrop Layer";
++        render_target_data.submitted_backdrop = false;
+         render_target_data.keep_alive_frame_count = keep_alive_frame_count_;
+         ColorAttachment color0 =
+             render_target_data.render_target.GetColorAttachment(0);
+@@ -180,10 +187,53 @@
+         .used_this_frame = true,                            //
+         .keep_alive_frame_count = keep_alive_frame_count_,  //
+         .config = config,                                   //
+-        .render_target = created_target                     //
++        .render_target = created_target,
++        .backdrop_layer = label == "Backdrop Layer",
+     });
+   }
+   return created_target;
++}
++
++static ISize BackdropBucket(ISize size) {
++  const auto bucket = [](int64_t extent) {
++    const auto rounded = (extent + 63) & ~int64_t{63};
++    return rounded - extent <= extent / 8 ? rounded : extent;
++  };
++  return {bucket(size.width), bucket(size.height)};
++}
++
++ISize RenderTargetCache::BackdropAllocationSize(ISize size) const {
++  if (!CacheEnabled() || size.width < 512 || size.height < 256) {
++    return size;
++  }
++  const auto bucket = BackdropBucket(size);
++  bool changing_size = false;
++  for (const auto& entry : render_target_data_) {
++    if (!entry.backdrop_layer || !entry.config.has_msaa) {
++      continue;
++    }
++    if (entry.config.size == size) {
++      return size;
++    }
++    changing_size |= BackdropBucket(entry.config.size) == bucket;
++  }
++  return changing_size ? bucket : size;
++}
++
++void RenderTargetCache::RecycleSubmittedBackdropTarget(
++    const std::shared_ptr<Texture>& color,
++    const std::shared_ptr<Texture>& resolve) {
++  if (!CacheEnabled() || !color || !resolve || color == resolve) {
++    return;
++  }
++  for (auto& entry : render_target_data_) {
++    const auto& attachment = entry.render_target.GetColorAttachment(0);
++    if (entry.used_this_frame && attachment.texture == color &&
++        attachment.resolve_texture == resolve) {
++      entry.submitted_backdrop = true;
++      return;
++    }
++  }
+ }
+ 
+ size_t RenderTargetCache::CachedTextureCount() const {
+--- a/engine/src/flutter/impeller/display_list/canvas.h
++++ b/engine/src/flutter/impeller/display_list/canvas.h
+@@ -270,6 +270,7 @@
+   struct SaveLayerState {
+     Paint paint;
+     Rect coverage;
++    bool recycle_backdrop = false;
+   };
+ 
+   // Visible for testing.
+@@ -318,6 +319,14 @@
+   std::vector<LazyRenderingConfig> render_passes_;
+   std::vector<SaveLayerState> save_layer_state_;
+ 
++  struct CompletedBackdrop {
++    InlinePassContext* consumer;
++    std::weak_ptr<Texture> color;
++    std::weak_ptr<Texture> resolve;
++  };
++  std::vector<CompletedBackdrop> completed_backdrops_;
++  void RetireBackdropLayers(InlinePassContext* consumer, bool submitted);
++
+   /// Backdrop layers identified by an optional backdrop id.
+   ///
+   /// This is not the same as the [backdrop_count_] below as not
+--- a/engine/src/flutter/impeller/display_list/canvas.cc
++++ b/engine/src/flutter/impeller/display_list/canvas.cc
+@@ -193,7 +193,8 @@
+ static std::unique_ptr<EntityPassTarget> CreateRenderTarget(
+     ContentContext& renderer,
+     ISize size,
+-    const Color& clear_color, bool multisample = true) {
++    const Color& clear_color, bool multisample = true,
++    std::string_view label = "EntityPass") {
+   const std::shared_ptr<Context>& context = renderer.GetContext();
+ 
+   /// All of the load/store actions are managed by `InlinePassContext` when
+@@ -207,7 +208,7 @@
+         /*context=*/*context,
+         /*size=*/size,
+         /*mip_count=*/1,
+-        /*label=*/"EntityPass",
++        /*label=*/label,
+         /*color_attachment_config=*/
+         RenderTarget::AttachmentConfigMSAA{
+             .storage_mode = StorageMode::kDeviceTransient,
+@@ -221,7 +222,7 @@
+         *context,  // context
+         size,      // size
+         /*mip_count=*/1,
+-        "EntityPass",  // label
++        label,         // label
+         RenderTarget::AttachmentConfig{
+             .storage_mode = StorageMode::kDevicePrivate,
+             .load_action = LoadAction::kDontCare,
+@@ -1977,6 +1978,14 @@
+     }
+   }
+ 
++  bool recycle_backdrop = false;
++#if defined(_WIN32)
++  recycle_backdrop = !pixel_aligned_tint && backdrop_filter &&
++                     backdrop_filter->asBlur() && !backdrop_id &&
++                     paint.blend_mode == BlendMode::kSrcOver &&
++                     !paint.image_filter && !paint.color_filter;
++#endif
++
+   if (const auto* runtime = backdrop_filter
+                                 ? backdrop_filter->asRuntimeEffectFilter()
+                                 : nullptr;
+@@ -2049,6 +2058,13 @@
+     return SkipUntilMatchingRestore(total_content_depth);
+   }
+ 
++  // Preserve the logical coverage while allocating into a nearby bucket.
++  if (recycle_backdrop &&
++      renderer_.GetDeviceCapabilities().SupportsOffscreenMSAA()) {
++    subpass_size =
++        renderer_.GetRenderTargetCache()->BackdropAllocationSize(subpass_size);
++  }
++
+   // When there are scaling filters present, these contents may exceed the
+   // maximum texture size. Perform a clamp here, which may cause rendering
+   // artifacts.
+@@ -2173,9 +2189,12 @@
+                           CreateRenderTarget(renderer_,                 //
+                                              subpass_size,              //
+                                              Color::BlackTransparent(),
+-                                             !pixel_aligned_tint)));
++                                             !pixel_aligned_tint,
++                                             recycle_backdrop ? "Backdrop Layer"
++                                                              : "EntityPass")));
+   save_layer_state_.push_back(SaveLayerState{
+-      paint_copy, subpass_coverage.Shift(-coverage_origin_adjustment)});
++      paint_copy, subpass_coverage.Shift(-coverage_origin_adjustment),
++      recycle_backdrop});
+ 
+   CanvasStackEntry entry;
+   entry.transform = transform_stack_.back().transform;
+@@ -2206,6 +2225,19 @@
+       Matrix::MakeTranslation(Vector3(-local_position)));
+   backdrop_entity.SetClipDepth(std::numeric_limits<uint32_t>::max());
+   backdrop_entity.Render(renderer_, GetCurrentRenderPass());
++}
++
++void Canvas::RetireBackdropLayers(InlinePassContext* consumer, bool submitted) {
++  std::erase_if(completed_backdrops_, [&](const CompletedBackdrop& target) {
++    if (target.consumer != consumer) {
++      return false;
++    }
++    if (submitted) {
++      renderer_.GetRenderTargetCache()->RecycleSubmittedBackdropTarget(
++          target.color.lock(), target.resolve.lock());
++    }
++    return true;
++  });
+ }
+ 
+ bool Canvas::Restore() {
+@@ -2256,7 +2288,11 @@
+             transform_stack_.back().transform                      //
+     );
+ 
+-    lazy_render_pass.GetInlinePassContext()->EndPass();
++    auto* child_pass = lazy_render_pass.GetInlinePassContext();
++    const bool child_submitted = child_pass->EndPass();
++    if (!completed_backdrops_.empty()) {
++      RetireBackdropLayers(child_pass, child_submitted);
++    }
+ 
+     // Round the subpass texture position for pixel alignment with the parent
+     // pass render target. By default, we draw subpass textures with nearest
+@@ -2314,10 +2350,18 @@
+       }
+     }
+ 
+-    element_entity.Render(
+-        renderer_,                                                      //
+-        *render_passes_.back().GetInlinePassContext()->GetRenderPass()  //
+-    );
++    auto* consumer = render_passes_.back().GetInlinePassContext();
++    const bool drawn =
++        element_entity.Render(renderer_, *consumer->GetRenderPass());
++    if (drawn && child_submitted && save_layer_state.recycle_backdrop) {
++      const auto color =
++          lazy_render_pass.GetEntityPassTarget()->GetRenderTarget()
++              .GetColorAttachment(0);
++      if (color.resolve_texture && color.resolve_texture != color.texture) {
++        completed_backdrops_.push_back(
++            {consumer, color.texture, color.resolve_texture});
++      }
++    }
+     clip_coverage_stack_.PopSubpass();
+     transform_stack_.pop_back();
+ 
+@@ -2725,6 +2769,10 @@
+     return nullptr;
+   }
+ 
++  if (!completed_backdrops_.empty()) {
++    RetireBackdropLayers(rendering_config.GetInlinePassContext(), true);
++  }
++
+   const std::shared_ptr<Texture>& input_texture =
+       rendering_config.GetInlinePassContext()->GetTexture();
+ 
+@@ -2921,6 +2969,7 @@
+     // Not much we can do.
+     VALIDATION_LOG << "Failed to submit command buffers";
+   }
++  completed_backdrops_.clear();
+   render_passes_.clear();
+   renderer_.GetRenderTargetCache()->End();
+   clip_geometry_.clear();
