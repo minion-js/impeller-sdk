@@ -146,6 +146,7 @@ FLUTTER_PATCHES=(
     gles-runtime-stage
     hdr-output
     nested-text
+    backdrop-tint-layer
 )
 
 # Maps an Android ABI to the engine's --android-cpu value.

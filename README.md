@@ -15,7 +15,7 @@ for Minion's renderer, and package the SDK for every Minion platform.
 
 ## What the patches add
 
-`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `11`). Guard every use so the
+`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `12` on Windows and `11` elsewhere). Guard every use so the
 same code still compiles against the stock SDK:
 
 ```c
@@ -52,6 +52,13 @@ A placeholder is one U+FFFC character (one UTF-16 code unit) in every index the 
 reports. Placeholders cut off by `ImpellerParagraphStyleSetMaxLines` are missing from the end of
 the placeholder rects. `impeller.hpp` has matching C++ wrappers. The header comments in
 [`patches/interop.patch`](patches/interop.patch) document every parameter.
+
+### Windows backdrop tint layers
+
+On Windows, extension level 12 adds `ImpellerDisplayListBuilderSaveBackdropTintLayer`.
+Use it for a backdrop filter when the only draw inside the layer is a rectangular tint.
+The renderer uses a single-sample attachment when the layer and transformed bounds align
+with device pixels. The backdrop filter and the window target keep their existing sampling.
 
 ### Vulkan surfaces
 
