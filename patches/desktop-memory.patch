@@ -29,8 +29,8 @@
  ContentContext::CreateDefaultPipelines(const Context& context) {
    auto pipelines = std::make_unique<Pipelines>();
  
-+#if defined(FML_OS_WIN)
-+  // On Windows, only the pipelines nearly every scene draws with are built up
++#if defined(FML_OS_WIN) || defined(__EMSCRIPTEN__)
++  // On Windows and WebGL, only pipelines nearly every scene draws with are built up
 +  // front; the rest are built the first time a scene draws with them. Each
 +  // pipeline the driver compiles holds memory for the life of the process.
 +  constexpr bool kEagerDefaults = false;
