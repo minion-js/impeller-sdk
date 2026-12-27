@@ -1,0 +1,19 @@
+--- a/src/common/PoolAlloc.cpp
++++ b/src/common/PoolAlloc.cpp
+@@ -25,6 +25,8 @@
+ #    include <sanitizer/asan_interface.h>
+ #endif
+ 
++// The Microsoft CRT supplies these overloads.
++#if !defined(_MSC_VER)
+ // Flutter patch - libcxx requires overrides of operator new with
+ // std::nothrow_t if operator new has been overridden and exceptions are
+ // disabled.
+@@ -34,6 +36,7 @@
+ void* operator new[](size_t size, const std::nothrow_t&) noexcept {
+   return ::operator new[](size);
+ }
++#endif
+ 
+ namespace angle
+ {

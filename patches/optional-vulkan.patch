@@ -1,0 +1,53 @@
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+@@ -2045,7 +2045,7 @@
+   return program.Leak();
+ }
+ 
+-#if defined(IMPELLER_MINION_RUNTIME_COMPILER)
++#if defined(IMPELLER_MINION_RUNTIME_COMPILER) && IMPELLER_ENABLE_VULKAN
+ namespace {
+ 
+ constexpr size_t kStageCacheSlots = 128;
+@@ -2188,7 +2188,7 @@
+     const char* cache_directory,
+     ImpellerFragmentDiagnosticCallback on_error,
+     void* user_data) {
+-#if defined(IMPELLER_MINION_RUNTIME_COMPILER)
++#if defined(IMPELLER_MINION_RUNTIME_COMPILER) && IMPELLER_ENABLE_VULKAN
+   if (source_length == 0) {
+     if (on_error) {
+       on_error("Empty GLSL fragment source.", user_data);
+--- a/engine/src/flutter/impeller/tools/shaders_gles.gni
++++ b/engine/src/flutter/impeller/tools/shaders_gles.gni
+@@ -38,7 +38,7 @@
+     }
+ 
+     # Metal reflectors generate a superset of information.
+-    if (impeller_enable_metal || impeller_enable_vulkan) {
++    if (impeller_enable_metal || impeller_enable_vulkan || (is_win && !is_300)) {
+       if (is_300) {
+         intermediates_subdir = "gles3"
+         mnemonic = "IMPELLERC_GLES3"
+@@ -119,7 +119,7 @@
+       public_deps += [ ":$analyze_lib" ]
+     }
+ 
+-    if (!impeller_enable_metal && !impeller_enable_vulkan) {
++    if (!impeller_enable_metal && !impeller_enable_vulkan && (!is_win || is_300)) {
+       public_deps += [ ":$reflect_gles" ]
+     }
+   }
+--- a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
++++ b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
+@@ -94,8 +94,8 @@
+     "backend",
+   ]
+ 
+-  # The runtime stage compiler for Vulkan targets. Apple targets use Metal.
+-  if (impeller_enable_vulkan && !is_apple) {
++  # Windows also needs the runtime compiler for GLES effects.
++  if ((impeller_enable_vulkan || is_win) && !is_apple) {
+     defines = [ "IMPELLER_MINION_RUNTIME_COMPILER=1" ]
+     deps = [ "../../compiler:compiler_lib" ]
+   }

@@ -1,5 +1,10 @@
 # Minion Impeller SDK
 
+Windows targets ending in `-angle` omit the Impeller Vulkan backend. The standard
+Windows targets include both backends. Both variants ship ANGLE with Direct3D 11
+and WARP and retain the runtime compiler for OpenGL ES effects. Build just one
+variant with `./build.sh build windows-x64-angle` or `./build.sh build windows-arm64-angle`.
+
 Builds of Flutter's [Impeller interop SDK](https://github.com/flutter/flutter/tree/master/engine/src/flutter/impeller/toolkit/interop)
 (`impeller_sdk.zip`) for Android, iOS, Windows and the web. The patches expose typography features
 that the engine's text stack (`txt` / SkParagraph) already implements, extend the Vulkan backend
@@ -9,7 +14,7 @@ for Minion's renderer, and package the SDK for every Minion platform.
   (`685f4cfaa9d07d1504a7d1bf8a8daa8573000d57`), the revision Minion pins.
 - Android ABIs: `arm64-v8a`, `armeabi-v7a`, `x86_64`.
 - iOS targets: arm64 devices and arm64 or x86_64 simulators.
-- Windows targets: `windows-x64`, `windows-arm64`.
+- Windows targets include `windows-x64`, `windows-arm64`, `windows-x64-angle` and `windows-arm64-angle`.
 - Web target: `wasm32` (OpenGL ES 3 on WebGL 2, static library).
 - Releases: `<revision>-minion.<n>`, where `<n>` is [`RELEASE`](RELEASE).
 
@@ -173,6 +178,8 @@ https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-ios-simulator-x86_64.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-windows-x64.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-windows-arm64.zip
+https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-windows-x64-angle.zip
+https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-windows-arm64-angle.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/impeller-sdk-wasm32.zip
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/SHA256SUMS
 ```
@@ -295,6 +302,8 @@ runtime, which does not build for WebAssembly.
 
 | Patch | Change |
 | --- | --- |
+| `angle-msvc` | Use the Microsoft CRT nothrow allocation overloads on Windows |
+| `optional-vulkan` | Keep the GLES effect compiler and separate GLES shader outputs when building without Vulkan |
 | `windows-toolchain` | Select an installed Windows SDK (`WINDOWS_SDK_VERSION`) |
 | `interop` | Typography, Vulkan surfaces, offscreen passes and the runtime stage compiler (extension levels 1–8) |
 | `vulkan-pixel-writer` | Write uploads directly into Vulkan staging memory |

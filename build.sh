@@ -8,7 +8,7 @@
 #
 # Android: arm64-v8a armeabi-v7a x86_64 (default on Linux).
 # iOS: ios-arm64 ios-simulator-arm64 ios-simulator-x86_64 (default on macOS).
-# Windows: windows-x64 windows-arm64 (default on Windows; run from Git Bash).
+# Windows: windows-x64 windows-arm64 windows-x64-angle windows-arm64-angle (default on Windows; run from Git Bash).
 # Web: wasm32 (on Linux or WSL). Name it when syncing too: only then is Emscripten fetched, and
 # a sync for wasm32 alone skips the Android and Fuchsia dependencies.
 #
@@ -149,6 +149,7 @@ FLUTTER_PATCHES=(
     backdrop-tint-layer
     reuse-backdrop-targets
     translation-cache
+    optional-vulkan
 )
 
 # Maps an Android ABI to the engine's --android-cpu value.
@@ -264,6 +265,13 @@ apply_patch() {
     if ! git -C "$glslang" apply --reverse --check "$spirv_patch" 2>/dev/null; then
         git -C "$glslang" apply "$spirv_patch"
     fi
+    if [[ $HOST_OS == windows ]]; then
+        local angle=$ENGINE/flutter/third_party/angle
+        local angle_patch=$ROOT/patches/angle-msvc.patch
+        if ! git -C "$angle" apply --reverse --check "$angle_patch" 2>/dev/null; then
+            git -C "$angle" apply "$angle_patch"
+        fi
+    fi
     log "Applied the Minion patches"
 }
 
@@ -286,11 +294,22 @@ build_target() {
             fi
             gn_args=(--ios --simulator --simulator-cpu "$cpu")
             ;;
-        windows-x64|windows-arm64)
+        windows-x64|windows-arm64|windows-x64-angle|windows-arm64-angle)
             # Flutter's windows_host_engine and windows_arm_host_engine release builders.
             platform=windows
             cpu=${target#windows-}
-            gn_args=(--runtime-mode release)
+            cpu=${cpu%-angle}
+            gn_args=(--runtime-mode release
+                     --gn-args=angle_enable_vulkan=false
+                     --gn-args=angle_enable_gl=false
+                     --gn-args=angle_enable_swiftshader=false
+                     --gn-args=angle_build_vulkan_system_info=false)
+            if [[ $target == *-angle ]]; then
+                gn_args+=(--gn-args=impeller_enable_vulkan=false
+                          --gn-args=shell_enable_vulkan=false
+                          --gn-args=test_enable_vulkan=false
+                          --gn-args=skia_use_vulkan=false)
+            fi
             if [[ $cpu == arm64 ]]; then
                 gn_args+=(--windows-cpu arm64)
             fi
@@ -389,6 +408,7 @@ package_sdk() {
     cp "$ENGINE/flutter/sky/packages/sky_engine/LICENSE" "$extra/THIRD_PARTY_LICENSES"
     if [[ -n $angle ]]; then
         add_angle "$extra" "$angle"
+        cp "$ROOT/patches/angle-msvc.patch" "$extra/"
     fi
     for patch in "${FLUTTER_PATCHES[@]}" glslang-compact-instructions; do
         cp "$ROOT/patches/$patch.patch" "$extra/$patch.patch"
@@ -460,7 +480,7 @@ build() {
     if [[ $# -eq 0 ]]; then
         case $HOST_OS in
             macos) set -- ios-arm64 ios-simulator-arm64 ios-simulator-x86_64 ;;
-            windows) set -- windows-x64 windows-arm64 ;;
+            windows) set -- windows-x64 windows-arm64 windows-x64-angle windows-arm64-angle ;;
             *) set -- arm64-v8a armeabi-v7a x86_64 ;;
         esac
     fi
