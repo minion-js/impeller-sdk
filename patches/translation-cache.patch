@@ -1,0 +1,43 @@
+diff --git a/engine/src/flutter/impeller/display_list/canvas.cc b/engine/src/flutter/impeller/display_list/canvas.cc
+index 78d35747..8e925fdf 100644
+--- a/engine/src/flutter/impeller/display_list/canvas.cc
++++ b/engine/src/flutter/impeller/display_list/canvas.cc
+@@ -15,6 +15,7 @@
+ #include "display_list/effects/dl_color_filter.h"
+ #include "display_list/effects/dl_color_source.h"
+ #include "display_list/effects/dl_image_filter.h"
++#include "display_list/effects/image_filters/dl_matrix_image_filter.h"
+ #include "display_list/effects/image_filters/dl_runtime_effect_image_filter.h"
+ #include "impeller/entity/contents/runtime_effect_contents.h"
+ #include "impeller/entity/geometry/rect_geometry.h"
+@@ -2065,6 +2066,16 @@ void Canvas::SaveLayer(const Paint& paint,
+         renderer_.GetRenderTargetCache()->BackdropAllocationSize(subpass_size);
+   }
+ 
++#if defined(_WIN32)
++  // Integral and fractional offsets of a large translated layer can differ
++  // by a row. Keep the logical bounds, but reuse the MSAA allocation.
++  const auto* matrix = paint.image_filter ? paint.image_filter->asMatrix() : nullptr;
++  if (matrix && matrix->matrix().IsTranslationOnly() &&
++      !backdrop_filter && subpass_size.width >= 512 && subpass_size.height >= 192) {
++    subpass_size.height = (subpass_size.height + 63) & ~int64_t{63};
++  }
++#endif
++
+   // When there are scaling filters present, these contents may exceed the
+   // maximum texture size. Perform a clamp here, which may cause rendering
+   // artifacts.
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+index 20ae62b1..dee84346 100644
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+@@ -92,6 +92,9 @@ IMPELLER_EXTERN_C_BEGIN
+ /// extensions change.
+ ///
+ #define IMPELLER_MINION_EXTENSIONS 11
++#if defined(_WIN32)
++#define IMPELLER_MINION_TRANSLATION_CACHE 1
++#endif
+ 
+ //------------------------------------------------------------------------------
+ /// The current Impeller API version.

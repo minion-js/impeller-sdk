@@ -148,6 +148,7 @@ FLUTTER_PATCHES=(
     nested-text
     backdrop-tint-layer
     reuse-backdrop-targets
+    translation-cache
 )
 
 # Maps an Android ABI to the engine's --android-cpu value.
