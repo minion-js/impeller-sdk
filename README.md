@@ -1,26 +1,39 @@
 # Minion Impeller SDK
 
-Windows targets ending in `-angle` omit the Impeller Vulkan backend. The standard
-Windows targets include both backends. Both variants ship ANGLE with Direct3D 11
-and WARP and retain the runtime compiler for OpenGL ES effects. Build just one
-variant with `./build.sh build windows-x64-angle` or `./build.sh build windows-arm64-angle`.
-
 Builds of Flutter's [Impeller interop SDK](https://github.com/flutter/flutter/tree/master/engine/src/flutter/impeller/toolkit/interop)
 (`impeller_sdk.zip`) for Android, iOS, Windows and the web. The patches expose typography features
 that the engine's text stack (`txt` / SkParagraph) already implements, extend the Vulkan backend
-for Minion's renderer, and package the SDK for every Minion platform.
+for Minion's renderer, and package the SDK for each target.
+
+> **Status:** Minion uses the Android, Windows and web builds. It has no iOS host.
+
+## Contents
+
+- [What the patches add](#what-the-patches-add)
+- [Release assets](#release-assets)
+- [Building](#building)
+    - [Windows](#windows)
+    - [wasm32 in WSL](#wasm32-in-wsl)
+    - [Patches](#patches)
+    - [GitHub Actions](#github-actions)
+- [Changing a patch](#changing-a-patch)
+- [License](#license)
+
+## Targets
 
 - Engine: flutter/flutter at the commit in [`REVISION`](REVISION)
   (`685f4cfaa9d07d1504a7d1bf8a8daa8573000d57`), the revision Minion pins.
 - Android ABIs: `arm64-v8a`, `armeabi-v7a`, `x86_64`.
 - iOS targets: arm64 devices and arm64 or x86_64 simulators.
-- Windows targets include `windows-x64`, `windows-arm64`, `windows-x64-angle` and `windows-arm64-angle`.
+- Windows targets: `windows-x64`, `windows-arm64`, `windows-x64-angle` and `windows-arm64-angle`. The
+  `-angle` targets leave out Impeller's Vulkan backend; the others have both backends. All of them
+  ship ANGLE with Direct3D 11 and WARP and keep the runtime compiler for OpenGL ES effects.
 - Web target: `wasm32` (OpenGL ES 3 on WebGL 2, static library).
 - Releases: `<revision>-minion.<n>`, where `<n>` is [`RELEASE`](RELEASE).
 
 ## What the patches add
 
-`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `12` on Windows and `11` elsewhere). Guard every use so the
+`include/impeller.h` defines `IMPELLER_MINION_EXTENSIONS` (currently `11`). Guard every use so the
 same code still compiles against the stock SDK:
 
 ```c
@@ -31,16 +44,16 @@ ImpellerParagraphStyleSetLetterSpacing(style, 1.5f);
 
 `IMPELLER_VERSION` is unchanged.
 
-| Feature | API |
-| --- | --- |
-| Letter spacing | `ImpellerParagraphStyleSetLetterSpacing` |
-| Word spacing | `ImpellerParagraphStyleSetWordSpacing` |
-| Even leading for line height | `ImpellerParagraphStyleSetHalfLeading` |
-| OpenType features (`tnum`, `liga`, `smcp`, …) | `ImpellerParagraphStyleSetFontFeature`, `ImpellerParagraphStyleClearFontFeatures` |
-| Variable font axes (`wght`, `wdth`, `opsz`, …) | `ImpellerParagraphStyleSetFontVariationAxis`, `ImpellerParagraphStyleClearFontVariationAxes` |
-| Text shadows | `ImpellerTextShadow`, `ImpellerParagraphStyleAddTextShadow`, `ImpellerParagraphStyleClearTextShadows` |
-| Inline placeholders | `ImpellerPlaceholderStyle`, `ImpellerParagraphBuilderAddPlaceholder`, `ImpellerParagraphGetPlaceholderRects` |
-| Boxes for a text range | `ImpellerParagraphGetRectsForRange` |
+| Feature                                        | API                                                                                                          |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Letter spacing                                 | `ImpellerParagraphStyleSetLetterSpacing`                                                                     |
+| Word spacing                                   | `ImpellerParagraphStyleSetWordSpacing`                                                                       |
+| Even leading for line height                   | `ImpellerParagraphStyleSetHalfLeading`                                                                       |
+| OpenType features (`tnum`, `liga`, `smcp`, …)  | `ImpellerParagraphStyleSetFontFeature`, `ImpellerParagraphStyleClearFontFeatures`                            |
+| Variable font axes (`wght`, `wdth`, `opsz`, …) | `ImpellerParagraphStyleSetFontVariationAxis`, `ImpellerParagraphStyleClearFontVariationAxes`                 |
+| Text shadows                                   | `ImpellerTextShadow`, `ImpellerParagraphStyleAddTextShadow`, `ImpellerParagraphStyleClearTextShadows`        |
+| Inline placeholders                            | `ImpellerPlaceholderStyle`, `ImpellerParagraphBuilderAddPlaceholder`, `ImpellerParagraphGetPlaceholderRects` |
+| Boxes for a text range                         | `ImpellerParagraphGetRectsForRange`                                                                          |
 
 Decoration color and style need no patch: the stock `ImpellerTextDecoration` already carries
 `color`, `style` (solid, double, dotted, dashed, wavy) and `thickness_multiplier`.
@@ -60,7 +73,8 @@ the placeholder rects. `impeller.hpp` has matching C++ wrappers. The header comm
 
 ### Windows backdrop tint layers
 
-On Windows, extension level 12 adds `ImpellerDisplayListBuilderSaveBackdropTintLayer`.
+On Windows, the SDK has `ImpellerDisplayListBuilderSaveBackdropTintLayer`. It has no extension
+level of its own: the header declares it under `_WIN32`, since release `minion.15`.
 Use it for a backdrop filter when the only draw inside the layer is a rectangular tint.
 The renderer uses a single-sample attachment when the layer and transformed bounds align
 with device pixels. The backdrop filter and the window target keep their existing sampling.
@@ -184,15 +198,17 @@ https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n
 https://github.com/minion-js/impeller-sdk/releases/download/<revision>-minion.<n>/SHA256SUMS
 ```
 
+A release can hold only some of the targets. `SHA256SUMS` lists the files of a release.
+
 Each zip includes `include/impeller.h`, `include/impeller.hpp`, `README.md`, `examples/` and
 `LICENSE.sdk.md`, and the libraries of its platform:
 
-| Platform | Libraries |
-| --- | --- |
-| Android | `lib/libimpeller.so`, `lib/libimpeller.a` |
-| iOS | `lib/libimpeller.a` (link the one for the app's destination and CPU) |
-| Windows | `lib/impeller.dll`, its import library `lib/impeller.dll.lib`, the static `lib/impeller.lib` and `bin/impellerc.exe`; ANGLE's `lib/libEGL.dll` and `lib/libGLESv2.dll` with their import libraries and `include/{EGL,GLES2,GLES3,KHR}` headers |
-| wasm32 | `lib/libimpeller.a` |
+| Platform | Libraries                                                                                                                                                                                                                                      |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Android  | `lib/libimpeller.so`, `lib/libimpeller.a`                                                                                                                                                                                                      |
+| iOS      | `lib/libimpeller.a` (link the one for the app's destination and CPU)                                                                                                                                                                           |
+| Windows  | `lib/impeller.dll`, its import library `lib/impeller.dll.lib`, the static `lib/impeller.lib` and `bin/impellerc.exe`; ANGLE's `lib/libEGL.dll` and `lib/libGLESv2.dll` with their import libraries and `include/{EGL,GLES2,GLES3,KHR}` headers |
+| wasm32   | `lib/libimpeller.a`                                                                                                                                                                                                                            |
 
 Every zip also includes `LICENSE` (Flutter's BSD-3-Clause license), `THIRD_PARTY_LICENSES` (the
 engine's license list for bundled third-party code), `MINION.md` and the patches it was built
@@ -228,6 +244,7 @@ Xcode, the iOS SDKs and the Metal compiler. Windows targets need Windows. Allow 
 ./build.sh build ios-arm64      # one iOS device build
 ./build.sh build ios-simulator-arm64  # one Apple silicon simulator build
 ./build.sh build windows-arm64  # one Windows build
+./build.sh build windows-x64-angle  # one Windows build without Vulkan
 ./build.sh sync wasm32          # also fetch Emscripten; skip Android and Fuchsia dependencies
 ./build.sh build wasm32         # the web build
 ./build.sh all                  # sync + build
@@ -246,7 +263,7 @@ Google's toolchain package (`DEPOT_TOOLS_WIN_TOOLCHAIN=0`) and depot_tools' Pyth
   `WINDOWS_SDK_VERSION` to pick another ([`windows-toolchain.patch`](patches/windows-toolchain.patch)).
 - Long paths enabled in Windows (`LongPathsEnabled`). The script makes its git calls use long
   paths and LF line endings without changing the global git configuration.
-- ~70 GB for the checkout and both targets. Put `IMPELLER_SDK_WORK` on a large disk:
+- ~70 GB for the checkout and two targets. Put `IMPELLER_SDK_WORK` on a large disk:
 
 ```sh
 IMPELLER_SDK_WORK=D:/impeller-sdk-work ./build.sh all
@@ -258,12 +275,12 @@ The web build runs on Linux. On Windows, use a WSL 2 distribution and keep the c
 own file system (not under `/mnt`), which is much faster:
 
 ```powershell
-wsl --install Ubuntu-24.04 --name impeller-wasm --location D:\wsl\impeller-wasm
+wsl --install Ubuntu-24.04 --name impeller-wasm --location <folder>
 ```
 
 ```sh
 apt-get install -y git curl python3 xz-utils unzip zip pkg-config lsb-release file bzip2
-cd /mnt/d/minion/impeller-sdk    # this repository, through the Windows mount
+cd /mnt/<drive>/<path>/impeller-sdk    # this repository, through the Windows mount
 IMPELLER_SDK_WORK=$HOME/impeller-sdk-work ./build.sh all wasm32
 ```
 
@@ -272,23 +289,23 @@ Emscripten under `engine/src/flutter/prebuilts/emsdk`. A sync for wasm32 alone a
 Android and Fuchsia dependencies (~13 GB in total). The zip is written to `out/` of this
 repository.
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
+| Variable            | Default               | Meaning                                                 |
+| ------------------- | --------------------- | ------------------------------------------------------- |
 | `IMPELLER_SDK_WORK` | `~/impeller-sdk-work` | depot_tools, the flutter checkout and build directories |
-| `IMPELLER_SDK_OUT` | `./out` | release zips and `SHA256SUMS` |
-| `MINION_RELEASE` | `RELEASE` | `<n>` written into `MINION.md` |
-| `JOBS` | host CPU count | ninja parallelism |
+| `IMPELLER_SDK_OUT`  | `./out`               | release zips and `SHA256SUMS`                           |
+| `MINION_RELEASE`    | `RELEASE`             | `<n>` written into `MINION.md`                          |
+| `JOBS`              | host CPU count        | ninja parallelism                                       |
 
 `build` resets the flutter checkout to `REVISION` before applying the patches, so it can be rerun
 after editing a patch; ninja only recompiles what changed. Every target builds
 `flutter/impeller/toolkit/interop:sdk`:
 
-| Target | Flutter configuration |
-| --- | --- |
-| Android | `--android --android-cpu=<cpu> --no-lto` |
-| iOS | `--ios`, adding `--simulator --simulator-cpu=<cpu>` for simulator builds |
+| Target  | Flutter configuration                                                                                                                                 |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Android | `--android --android-cpu=<cpu> --no-lto`                                                                                                              |
+| iOS     | `--ios`, adding `--simulator --simulator-cpu=<cpu>` for simulator builds                                                                              |
 | Windows | `--runtime-mode release`, adding `--windows-cpu arm64` for arm64 (Flutter's `windows_host_engine` and `windows_arm_host_engine` builders), `--no-lto` |
-| wasm32 | `--wasm --runtime-mode release`; ninja target `impeller_sdk` |
+| wasm32  | `--wasm --runtime-mode release`; ninja target `impeller_sdk`                                                                                          |
 
 The wasm32 SDK builds in its own Emscripten toolchain, `//build/toolchain/wasm:impeller_sdk`
 ([`wasm.patch`](patches/wasm.patch)). It compiles with `-pthread` and `-sSUPPORT_LONGJMP=wasm`,
@@ -300,35 +317,40 @@ runtime, which does not build for WebAssembly.
 
 [`patches/`](patches) holds one patch per change, applied to the flutter checkout in this order:
 
-| Patch | Change |
-| --- | --- |
-| `angle-msvc` | Use the Microsoft CRT nothrow allocation overloads on Windows |
-| `optional-vulkan` | Keep the GLES effect compiler and separate GLES shader outputs when building without Vulkan |
-| `windows-toolchain` | Select an installed Windows SDK (`WINDOWS_SDK_VERSION`) |
-| `interop` | Typography, Vulkan surfaces, offscreen passes and the runtime stage compiler (extension levels 1–8) |
-| `vulkan-pixel-writer` | Write uploads directly into Vulkan staging memory |
-| `canvas-atlas` | Ordered texture atlas drawing |
-| `live-backdrop` | Material stages from the live backdrop |
-| `native-view-sync` | Android hardware buffer presents in window transactions |
-| `khr-deferred-allocation` | Allocate KHR swapchain buffers on first acquire |
-| `external-texture` | Direct3D 11 texture import and surface readback (extension level 9) |
-| `wasm` | The wasm32 target: GLSL ES 3.00 shaders on WebGL 2, `-pthread`, wasm setjmp, no LTO, the static SDK zip |
-| `desktop-memory` | On Windows, build uncommon pipelines on first use, request the minimum KHR swapchain images and start with a smaller glyph atlas and smaller frame buffers |
-| `gles-runtime-stage` | Compile Minion runtime effects for OpenGL ES (`ImpellerFragmentProgramCompileGLESNew`), visit their tightly packed inputs, and let live backdrops use GLES stages (extension level 10) |
-| `hdr-output` | `kImpellerPixelFormatRGBA16Float`, RGBA16F Vulkan offscreen surfaces, extended-range scRGB Vulkan swapchains (`VK_EXT_swapchain_colorspace`) and RGBA16F GLES layers under an RGBA16F default framebuffer (extension level 11) |
-| `nested-text` | Collect glyphs with the transform a nested display list is drawn with after `ImpellerDisplayListBuilderResetTransform`, so that its text is not left out |
+| Patch                     | Change                                                                                                                                                                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `windows-toolchain`       | Select an installed Windows SDK (`WINDOWS_SDK_VERSION`)                                                                                                                                                                        |
+| `interop`                 | Typography, Vulkan surfaces, offscreen passes and the runtime stage compiler (extension levels 1–8)                                                                                                                            |
+| `vulkan-pixel-writer`     | Write uploads directly into Vulkan staging memory                                                                                                                                                                              |
+| `canvas-atlas`            | Ordered texture atlas drawing                                                                                                                                                                                                  |
+| `live-backdrop`           | Material stages from the live backdrop                                                                                                                                                                                         |
+| `native-view-sync`        | Android hardware buffer presents in window transactions                                                                                                                                                                        |
+| `khr-deferred-allocation` | Allocate KHR swapchain buffers on first acquire                                                                                                                                                                                |
+| `external-texture`        | Direct3D 11 texture import and surface readback (extension level 9)                                                                                                                                                            |
+| `wasm`                    | The wasm32 target: GLSL ES 3.00 shaders on WebGL 2, `-pthread`, wasm setjmp, no LTO, the static SDK zip                                                                                                                        |
+| `desktop-memory`          | On Windows, build uncommon pipelines on first use, request the minimum KHR swapchain images and start with a smaller glyph atlas and smaller frame buffers                                                                     |
+| `gles-runtime-stage`      | Compile Minion runtime effects for OpenGL ES (`ImpellerFragmentProgramCompileGLESNew`), visit their tightly packed inputs, and let live backdrops use GLES stages (extension level 10)                                         |
+| `hdr-output`              | `kImpellerPixelFormatRGBA16Float`, RGBA16F Vulkan offscreen surfaces, extended-range scRGB Vulkan swapchains (`VK_EXT_swapchain_colorspace`) and RGBA16F GLES layers under an RGBA16F default framebuffer (extension level 11) |
+| `nested-text`             | Collect glyphs with the transform a nested display list is drawn with after `ImpellerDisplayListBuilderResetTransform`, so that its text is not left out                                                                       |
+| `backdrop-tint-layer`     | On Windows, draw a backdrop filter with a rectangular tint in a single-sample layer                                                                                                                                            |
+| `reuse-backdrop-targets`  | Reuse the render targets of large backdrops that change size                                                                                                                                                                   |
+| `translation-cache`       | Reuse the multisampled target of a translated layer; the header defines `IMPELLER_MINION_TRANSLATION_CACHE`                                                                                                                    |
+| `optional-vulkan`         | Keep the GLES effect compiler and separate GLES shader outputs when building without Vulkan                                                                                                                                    |
 
-`glslang-compact-instructions` applies to the separate glslang checkout.
+Two patches apply to separate checkouts: `angle-msvc` to ANGLE, on Windows only (it uses the
+Microsoft CRT nothrow allocation overloads), and `glslang-compact-instructions` to glslang (it fills
+the instruction table only when it is needed).
 
 ### GitHub Actions
 
 Run the **Build** workflow manually to upload one artifact per target: the Android ABIs and
-`wasm32` on `runner` (Linux), the iOS targets on `ios_runner` (macOS) and the Windows targets on
-`windows_runner`. Each job checks the extension level and the exported functions of its SDK; the
-wasm32 job also links the archive into a pthread module. Select `skip_ios` for a test run
-without iOS. Select `release` to publish the SDK zips of all four platforms and a `SHA256SUMS`
-file under `<revision>-minion.<n>`; the release needs every job to succeed.
-[`build.yml`](.github/workflows/build.yml)
+`wasm32` on `runner` (Linux), the iOS targets on `ios_runner` (macOS) and the Windows targets
+`windows-x64` and `windows-arm64` on `windows_runner`. It does not build the `-angle` targets;
+build those with `build.sh`. `targets` limits a test run to the targets you name. Each job checks
+the extension level and the exported functions of its SDK; the wasm32 job also links the archive
+into a pthread module. Select `skip_ios` for a test run without iOS. Select `release` to publish
+the zips of these targets and a `SHA256SUMS` file under `<revision>-minion.<n>`; the release needs
+every job to succeed. [`build.yml`](.github/workflows/build.yml)
 
 ## Changing a patch
 
@@ -345,6 +367,6 @@ file under `<revision>-minion.<n>`; the release needs every job to succeed.
 
 ## License
 
-The scripts, workflow and documentation here are MIT licensed ([`LICENSE`](LICENSE)). The patch
+The scripts, workflow and documentation here are MIT licensed ([`LICENSE`](LICENSE)). The patches
 and all SDK builds are Flutter engine code under Flutter's BSD 3-Clause license, with bundled
 third-party code under its own licenses; see [`NOTICE`](NOTICE).
