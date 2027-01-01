@@ -1,0 +1,228 @@
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.cc b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.cc
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.cc
+@@ -117,6 +117,22 @@
+ }  // namespace impeller
+ #endif  // IMPELLER_ENABLE_VULKAN
+ 
++#if defined(__ANDROID__)
++#include <android/hardware_buffer.h>
++#include <dlfcn.h>
++#include <unistd.h>
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++#if IMPELLER_ENABLE_VULKAN
++#include "impeller/renderer/backend/vulkan/android/ahb_texture_source_vk.h"
++#include "impeller/renderer/backend/vulkan/fence_waiter_vk.h"
++#include "impeller/renderer/backend/vulkan/queue_vk.h"
++#include "impeller/renderer/backend/vulkan/texture_vk.h"
++#endif
++#endif
++
+ namespace impeller::interop {
+ 
+ #define DEFINE_PEER_GETTER(cxx_type, c_type)    \
+@@ -862,6 +878,167 @@
+ #endif
+   return nullptr;
+ }
++
++#if defined(__ANDROID__)
++// The producer hands over a fresh, single-use RGBA buffer and a sync FD.
++// A submitted image is never rendered into again by its producer.
++IMPELLER_EXTERN_C
++ImpellerTexture ImpellerTextureCreateWithHardwareBufferNew(ImpellerContext context, void* handle,
++                                                           int acquire_fd) {
++    struct OwnedFence {
++        int fd;
++        ~OwnedFence() {
++            if (fd >= 0) close(fd);
++        }
++    } fence{acquire_fd};
++    if (!handle || !context) return nullptr;
++    auto renderer = GetPeer(context)->GetContext();
++    auto buffer = static_cast<AHardwareBuffer*>(handle);
++    AHardwareBuffer_Desc info{};
++    using Describe = void (*)(const AHardwareBuffer*, AHardwareBuffer_Desc*);
++    static auto describe =
++        reinterpret_cast<Describe>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_describe"));
++    if (!describe) return nullptr;
++    describe(buffer, &info);
++    if (info.layers != 1 || info.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM ||
++        !(info.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE))
++        return nullptr;
++
++#if IMPELLER_ENABLE_OPENGLES
++    if (renderer->GetBackendType() == impeller::Context::BackendType::kOpenGLES) {
++        auto display = eglGetCurrentDisplay();
++        auto client = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
++            eglGetProcAddress("eglGetNativeClientBufferANDROID"));
++        auto image =
++            reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
++        auto release =
++            reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
++        auto bind = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
++            eglGetProcAddress("glEGLImageTargetTexture2DOES"));
++        if (!display || !client || !image || !release || !bind) return nullptr;
++        if (fence.fd >= 0) {
++            auto sync =
++                reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
++            auto wait =
++                reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(eglGetProcAddress("eglWaitSyncKHR"));
++            auto destroy =
++                reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
++            if (!sync || !wait || !destroy) return nullptr;
++            EGLint attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence.fd, EGL_NONE};
++            auto token = sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
++            fence.fd = -1;
++            if (!token) return nullptr;
++            auto status = wait(display, token, 0);
++            destroy(display, token);
++            if (!status) return nullptr;
++        }
++        const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
++        auto imported =
++            image(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client(buffer), attrs);
++        if (!imported) return nullptr;
++        GLuint name = 0;
++        GLint previous = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
++        glGenTextures(1, &name);
++        glBindTexture(GL_TEXTURE_2D, name);
++        bind(GL_TEXTURE_2D, imported);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glBindTexture(GL_TEXTURE_2D, previous);
++        release(display, imported);
++        if (glGetError() != GL_NO_ERROR) {
++            glDeleteTextures(1, &name);
++            return nullptr;
++        }
++        ImpellerTextureDescriptor descriptor{};
++        descriptor.pixel_format = kImpellerPixelFormatRGBA8888;
++        descriptor.size.width = info.width;
++        descriptor.size.height = info.height;
++        descriptor.mip_count = 1;
++        return ImpellerTextureCreateWithOpenGLTextureHandleNew(context, &descriptor, name);
++    }
++#endif
++#if IMPELLER_ENABLE_VULKAN
++    if (renderer->GetBackendType() == impeller::Context::BackendType::kVulkan) {
++        const auto& ctx = impeller::ContextVK::Cast(*renderer);
++        const auto& device = ctx.GetDevice();
++        const auto& queue = ctx.GetGraphicsQueue();
++        auto source = std::make_shared<AHBTextureSourceVK>(renderer, buffer, info);
++        if (!source->IsValid()) return nullptr;
++        struct Import {
++            std::shared_ptr<AHBTextureSourceVK> image;
++            vk::UniqueSemaphore semaphore;
++            vk::UniqueCommandPool pool;
++        };
++        auto pending = std::make_shared<Import>();
++        pending->image = source;
++        if (fence.fd >= 0) {
++            if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkImportSemaphoreFdKHR) return nullptr;
++            auto [result, sem] = device.createSemaphoreUnique({});
++            if (result != vk::Result::eSuccess) return nullptr;
++            vk::ImportSemaphoreFdInfoKHR in;
++            in.semaphore = sem.get();
++            in.handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eSyncFd;
++            in.flags = vk::SemaphoreImportFlagBits::eTemporary;
++            in.fd = fence.fd;
++            if (device.importSemaphoreFdKHR(in) != vk::Result::eSuccess) return nullptr;
++            fence.fd = -1;
++            pending->semaphore = std::move(sem);
++        }
++        vk::CommandPoolCreateInfo pool_info;
++        pool_info.queueFamilyIndex = queue->GetIndex().family;
++        auto [pr, pool] = device.createCommandPoolUnique(pool_info);
++        if (pr != vk::Result::eSuccess) return nullptr;
++        pending->pool = std::move(pool);
++        vk::CommandBufferAllocateInfo alloc;
++        alloc.commandPool = pending->pool.get();
++        alloc.commandBufferCount = 1;
++        auto [ar, commands] = device.allocateCommandBuffers(alloc);
++        if (ar != vk::Result::eSuccess) return nullptr;
++        auto cmd = commands.front();
++        vk::CommandBufferBeginInfo begin;
++        begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
++        if (cmd.begin(begin) != vk::Result::eSuccess) return nullptr;
++        vk::ImageMemoryBarrier barrier;
++        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
++        barrier.dstQueueFamilyIndex = pool_info.queueFamilyIndex;
++        barrier.image = source->GetImage();
++        barrier.oldLayout = vk::ImageLayout::eGeneral;
++        barrier.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
++        barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead;
++        barrier.subresourceRange =
++            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
++        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
++                            vk::PipelineStageFlagBits::eFragmentShader, {}, {}, {}, barrier);
++        if (cmd.end() != vk::Result::eSuccess) return nullptr;
++        auto [fr, done] = device.createFenceUnique({});
++        if (fr != vk::Result::eSuccess) return nullptr;
++        vk::SubmitInfo submission;
++        vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
++        if (pending->semaphore) {
++            submission.waitSemaphoreCount = 1;
++            submission.pWaitSemaphores = &pending->semaphore.get();
++            submission.pWaitDstStageMask = &stage;
++        }
++        submission.commandBufferCount = 1;
++        submission.pCommandBuffers = &cmd;
++        auto status = ctx.GetFenceWaiter()->AddFence(
++            std::move(done),
++            [&](vk::Fence signal) {
++                return queue->Submit(submission, signal) == vk::Result::eSuccess
++                           ? absl::OkStatus()
++                           : absl::InternalError("Hardware buffer submit failed");
++            },
++            [pending]() {});
++        if (!status.ok()) return nullptr;
++        source->SetLayoutWithoutEncoding(barrier.newLayout);
++        return Create<Texture>(impeller::Context::BackendType::kVulkan,
++                               std::make_shared<TextureVK>(renderer, source))
++            .Leak();
++    }
++#endif
++    return nullptr;
++}
++#endif
+ 
+ IMPELLER_EXTERN_C
+ ImpellerTexture ImpellerTextureCreateWithOpenGLTextureHandleNew(
+diff --git a/engine/src/flutter/impeller/toolkit/interop/impeller.h b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+--- a/engine/src/flutter/impeller/toolkit/interop/impeller.h
++++ b/engine/src/flutter/impeller/toolkit/interop/impeller.h
+@@ -1653,6 +1653,17 @@
+     uint64_t handle  // transfer-in ownership
+ );
+ 
++#if defined(__ANDROID__)
++/// Import one immutable RGBA8 AHardwareBuffer. Takes ownership of the
++/// producer sync file descriptor, or -1 for a buffer already available.
++IMPELLER_EXPORT IMPELLER_NODISCARD ImpellerTexture IMPELLER_NULLABLE
++ImpellerTextureCreateWithHardwareBufferNew(
++    ImpellerContext IMPELLER_NONNULL context,
++    void* IMPELLER_NONNULL buffer,
++    int acquire_fd);
++#endif
++
++
+ //------------------------------------------------------------------------------
+ /// @brief      Retain a strong reference to the object. The object can be NULL
+ ///             in which case this method is a no-op.
+diff --git a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
+--- a/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
++++ b/engine/src/flutter/impeller/toolkit/interop/BUILD.gn
+@@ -89,6 +89,9 @@
+ # Wires up the public API entrypoints to the appropriate backends.
+ impeller_component("interop") {
+   sources = [ "impeller.cc" ]
++  if (is_android) {
++    libs = [ "EGL", "GLESv2" ]
++  }
+   public_deps = [
+     ":interop_base",
+     "backend",

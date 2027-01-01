@@ -151,6 +151,10 @@ FLUTTER_PATCHES=(
     translation-cache
     optional-vulkan
 )
+# Keep the standard SDK unchanged. Only canvas hosts request the import API.
+if [[ ${IMPELLER_GPU_CANVAS:-0} == 1 ]]; then
+    FLUTTER_PATCHES+=(android-hardware-buffer)
+fi
 
 # Maps an Android ABI to the engine's --android-cpu value.
 android_cpu() {
